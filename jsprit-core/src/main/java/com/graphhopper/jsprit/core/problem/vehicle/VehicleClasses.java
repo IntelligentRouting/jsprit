@@ -18,6 +18,10 @@
 package com.graphhopper.jsprit.core.problem.vehicle;
 
 import com.graphhopper.jsprit.core.problem.VehicleRoutingProblem;
+import com.graphhopper.jsprit.core.problem.job.Break;
+import com.graphhopper.jsprit.core.problem.job.Job;
+import com.graphhopper.jsprit.core.problem.solution.route.VehicleRoute;
+import com.graphhopper.jsprit.core.problem.solution.route.activity.TourActivity;
 
 import java.util.*;
 import java.util.function.Function;
@@ -45,6 +49,72 @@ public abstract class VehicleClasses {
 
     /** The vehicles of the class in fleet order; empty for a class number no vehicle has. */
     public abstract List<Vehicle> members(int vehicleClass);
+
+    /**
+     * What a fleet manager uses by default when a {@link VehicleRoutingProblem} is available:
+     * groups vehicles by their operational attributes (capacity dimensions, cost parameters, max velocity,
+     * profile, userData, start/end locations, shift window, return flag, break) and only the skills actually
+     * required by at least one job in the problem. Distinct {@code typeId} strings or unused per-vehicle
+     * lock skills therefore do not split otherwise identical vehicles into separate classes.
+     */
+    public static VehicleClasses fleetDefault(VehicleRoutingProblem vrp) {
+        return fleetDefault(vrp.getVehicles(), vrp);
+    }
+
+    public static VehicleClasses fleetDefault(Collection<? extends Vehicle> vehicles, VehicleRoutingProblem vrp) {
+        Set<String> requiredSkills = new HashSet<>();
+        for (Job job : vrp.getJobs().values()) {
+            requiredSkills.addAll(job.getRequiredSkills().values());
+        }
+        for (VehicleRoute route : vrp.getInitialVehicleRoutes()) {
+            for (TourActivity act : route.getActivities()) {
+                if (act instanceof TourActivity.JobActivity ja) {
+                    requiredSkills.addAll(ja.getJob().getRequiredSkills().values());
+                }
+            }
+        }
+        return by(vehicles, v -> problemFleetKey(v, requiredSkills));
+    }
+
+    private static Object problemFleetKey(Vehicle v, Set<String> requiredSkills) {
+        VehicleType type = v.getType();
+        VehicleTypeImpl.VehicleCostParams cp = type.getVehicleCostParams();
+        List<Object> key = new ArrayList<>(18);
+        key.add(type.getCapacityDimensions());
+        key.add(cp.fix);
+        key.add(cp.perDistanceUnit);
+        key.add(cp.perTransportTimeUnit);
+        key.add(cp.perWaitingTimeUnit);
+        key.add(cp.perServiceTimeUnit);
+        key.add(type.getMaxVelocity());
+        key.add(type.getProfile());
+        key.add(type.getUserData());
+        key.add(v.getUserData());
+        key.add(v.getStartLocation() == null ? null : v.getStartLocation().getId());
+        key.add(v.getEndLocation() == null ? null : v.getEndLocation().getId());
+        key.add(v.getEarliestDeparture());
+        key.add(v.getLatestArrival());
+        if (requiredSkills.isEmpty()) {
+            key.add(Collections.emptySet());
+        } else {
+            Set<String> effective = null;
+            for (String skill : v.getSkills().values()) {
+                if (requiredSkills.contains(skill)) {
+                    if (effective == null) effective = new HashSet<>();
+                    effective.add(skill);
+                }
+            }
+            key.add(effective == null ? Collections.emptySet() : effective);
+        }
+        key.add(v.isReturnToDepot());
+        Break br = v.getBreak();
+        if (br != null) {
+            key.add(new ArrayList<>(br.getTimeWindows()));
+            key.add(br.getServiceDuration());
+            key.add(br.hasVariableLocation() || br.getLocation() == null ? null : br.getLocation().getId());
+        }
+        return key;
+    }
 
     /**
      * What a fleet manager uses by default to decide which vehicles are interchangeable for an insertion:

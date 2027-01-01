@@ -84,6 +84,30 @@ class VehicleClassesTest {
     }
 
     @Test
+    void problemFleetDefaultIgnoresUnusedSkillsAndDistinctTypeIdsWithSameAttributes() {
+        VehicleTypeImpl t1 = VehicleTypeImpl.Builder.newInstance("type-1").addCapacityDimension(0, 100).setCostPerDistance(0.5).build();
+        VehicleTypeImpl t2 = VehicleTypeImpl.Builder.newInstance("type-2").addCapacityDimension(0, 100).setCostPerDistance(0.5).build();
+        VehicleTypeImpl t3 = VehicleTypeImpl.Builder.newInstance("type-3").addCapacityDimension(0, 200).setCostPerDistance(0.5).build();
+        Location depot = Location.newInstance(0, 0);
+        VehicleImpl a = VehicleImpl.Builder.newInstance("v1").setType(t1).setStartLocation(depot).addSkill("lock-v1").addSkill("crane").build();
+        VehicleImpl b = VehicleImpl.Builder.newInstance("v2").setType(t2).setStartLocation(depot).addSkill("lock-v2").addSkill("crane").build();
+        VehicleImpl c = VehicleImpl.Builder.newInstance("v3").setType(t2).setStartLocation(depot).addSkill("lock-v3").build();
+        VehicleImpl d = VehicleImpl.Builder.newInstance("v4").setType(t3).setStartLocation(depot).addSkill("lock-v4").addSkill("crane").build();
+
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+            .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+            .addVehicle(a).addVehicle(b).addVehicle(c).addVehicle(d)
+            .addJob(Service.Builder.newInstance("s1").setLocation(Location.newInstance(1, 1)).addRequiredSkill("crane").build())
+            .build();
+
+        VehicleClasses classes = VehicleClasses.fleetDefault(vrp);
+        assertEquals(3, classes.size());
+        assertEquals(classes.classOf(a), classes.classOf(b));
+        assertNotEquals(classes.classOf(a), classes.classOf(c));
+        assertNotEquals(classes.classOf(a), classes.classOf(d));
+    }
+
+    @Test
     void vehiclesOfAClassShareTheirStates() {
         VehicleImpl a = vehicle("a", 0, "x"), b = vehicle("b", 0, "y"), c = vehicle("c", 10, null);
         Service s = Service.Builder.newInstance("s").setLocation(Location.newInstance(1, 1)).build();

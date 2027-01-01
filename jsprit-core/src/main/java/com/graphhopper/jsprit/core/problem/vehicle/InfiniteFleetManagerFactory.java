@@ -17,6 +17,8 @@
  */
 package com.graphhopper.jsprit.core.problem.vehicle;
 
+import com.graphhopper.jsprit.core.problem.VehicleRoutingProblem;
+
 import java.util.Collection;
 
 /**
@@ -55,7 +57,15 @@ public class InfiniteFleetManagerFactory implements VehicleFleetManagerFactory {
      */
     @Override
     public VehicleFleetManager createFleetManager() {
-        return new InfiniteVehicles(vehicleClasses != null ? vehicleClasses : VehicleClasses.fleetDefault(vehicles));
+        return createFleetManager(null);
+    }
+
+    @Override
+    public VehicleFleetManager createFleetManager(VehicleRoutingProblem vrp) {
+        VehicleClasses classes = vehicleClasses != null
+            ? vehicleClasses
+            : (vrp != null ? VehicleClasses.fleetDefault(vehicles, vrp) : VehicleClasses.fleetDefault(vehicles));
+        return new InfiniteVehicles(classes);
     }
 
 }
