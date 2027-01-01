@@ -18,7 +18,9 @@
 
 package com.graphhopper.jsprit.core.algorithm.recreate;
 
+import com.graphhopper.jsprit.core.algorithm.recreate.listener.InsertionListener;
 import com.graphhopper.jsprit.core.problem.VehicleRoutingProblem;
+import com.graphhopper.jsprit.core.problem.constraint.DependencyType;
 import com.graphhopper.jsprit.core.problem.job.Job;
 import com.graphhopper.jsprit.core.problem.solution.route.VehicleRoute;
 import com.graphhopper.jsprit.core.problem.vehicle.Vehicle;
@@ -303,16 +305,95 @@ class InsertionDataUpdater {
     }
 
     /**
+     * Per-recreate-pass cache of best empty-route insertion per job index.
+     * <p>
+     * Within a single recreate pass, an empty route's best insertion for a job only changes if:
+     * <ul>
+     *   <li>its selected vehicle is taken by another route (checked via {@link VehicleFleetManager#isInUse}), or</li>
+     *   <li>a vehicle switch releases a previously used vehicle back to the fleet (handled via {@link #invalidate()}).</li>
+     * </ul>
+     * Jobs with inter- or intra-route dependencies bypass this cache.
+     */
+    static final class EmptyRouteCache {
+        private final InsertionData[] data;
+        private final VehicleRoute[] routes;
+        private final int[] epochs;
+        private final DependencyType[] dependencyTypes;
+        private int currentEpoch = 1;
+
+        EmptyRouteCache(int capacity, DependencyType[] dependencyTypes) {
+            this.data = new InsertionData[capacity];
+            this.routes = new VehicleRoute[capacity];
+            this.epochs = new int[capacity];
+            this.dependencyTypes = dependencyTypes;
+        }
+
+        void invalidate() {
+            currentEpoch++;
+        }
+
+        boolean isCacheable(int jobIndex) {
+            if (dependencyTypes == null || jobIndex >= dependencyTypes.length) {
+                return true;
+            }
+            DependencyType dep = dependencyTypes[jobIndex];
+            return dep != DependencyType.INTER_ROUTE && dep != DependencyType.INTRA_ROUTE;
+        }
+
+        InsertionData getOrCompute(int jobIndex, Job job, VehicleFleetManager fleetManager,
+                                   JobInsertionCostsCalculator calculator) {
+            if (epochs[jobIndex] == currentEpoch) {
+                InsertionData cached = data[jobIndex];
+                if (cached != null) {
+                    if (cached instanceof InsertionData.NoInsertionFound
+                            || cached.getSelectedVehicle() == null
+                            || !fleetManager.isInUse(cached.getSelectedVehicle())) {
+                        return cached;
+                    }
+                }
+            }
+            VehicleRoute emptyRoute = VehicleRoute.emptyRoute();
+            InsertionData computed = calculator.getInsertionData(emptyRoute, job, null, -1, null, Double.MAX_VALUE);
+            routes[jobIndex] = emptyRoute;
+            data[jobIndex] = computed;
+            epochs[jobIndex] = currentEpoch;
+            return computed;
+        }
+
+        VehicleRoute getRoute(int jobIndex) {
+            return routes[jobIndex];
+        }
+    }
+
+    static boolean hasDynamicEmptyRouteCosts(Collection<InsertionListener> listeners) {
+        for (InsertionListener listener : listeners) {
+            if (listener instanceof SolutionCompletenessRatio || listener instanceof DellAmicoFixCostCalculator) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Gets the best scored job using bounded queues (no version tracking needed).
      */
     static ScoredJob getBestBounded(boolean switchAllowed, Set<String> initialVehicleIds, VehicleFleetManager fleetManager,
                                     JobInsertionCostsCalculator insertionCostsCalculator, RegretScoringFunction scoringFunction,
                                     BoundedInsertionQueue[] queues, Collection<Job> unassignedJobs, List<ScoredJob> badJobs,
                                     VehicleRoutingProblem vrp) {
+        return getBestBounded(switchAllowed, initialVehicleIds, fleetManager, insertionCostsCalculator,
+                scoringFunction, queues, unassignedJobs, badJobs, vrp, null);
+    }
+
+    static ScoredJob getBestBounded(boolean switchAllowed, Set<String> initialVehicleIds, VehicleFleetManager fleetManager,
+                                    JobInsertionCostsCalculator insertionCostsCalculator, RegretScoringFunction scoringFunction,
+                                    BoundedInsertionQueue[] queues, Collection<Job> unassignedJobs, List<ScoredJob> badJobs,
+                                    VehicleRoutingProblem vrp, EmptyRouteCache emptyRouteCache) {
         ScoredJob bestScoredJob = null;
 
         for (Job j : unassignedJobs) {
-            BoundedInsertionQueue queue = queues[vrp.getJobIndex(j)];
+            int jobIndex = vrp.getJobIndex(j);
+            BoundedInsertionQueue queue = queues[jobIndex];
             VehicleRoute bestRoute = null;
             InsertionData best = null;
             InsertionData secondBest = null;
@@ -359,8 +440,15 @@ class InsertionDataUpdater {
             }
 
             // Consider empty route (new vehicle)
-            VehicleRoute emptyRoute = VehicleRoute.emptyRoute();
-            InsertionData emptyRouteData = insertionCostsCalculator.getInsertionData(emptyRoute, j, null, -1, null, Double.MAX_VALUE);
+            VehicleRoute emptyRoute;
+            InsertionData emptyRouteData;
+            if (emptyRouteCache != null && emptyRouteCache.isCacheable(jobIndex)) {
+                emptyRouteData = emptyRouteCache.getOrCompute(jobIndex, j, fleetManager, insertionCostsCalculator);
+                emptyRoute = emptyRouteCache.getRoute(jobIndex);
+            } else {
+                emptyRoute = VehicleRoute.emptyRoute();
+                emptyRouteData = insertionCostsCalculator.getInsertionData(emptyRoute, j, null, -1, null, Double.MAX_VALUE);
+            }
             if (!(emptyRouteData instanceof InsertionData.NoInsertionFound)) {
                 if (best == null) {
                     best = emptyRouteData;
@@ -398,11 +486,20 @@ class InsertionDataUpdater {
                                          JobInsertionCostsCalculator insertionCostsCalculator, RegretKScoringFunction scoringFunction,
                                          int k, BoundedInsertionQueue[] queues, Collection<Job> unassignedJobs,
                                          List<ScoredJob> badJobs, VehicleRoutingProblem vrp) {
+        return getBestWithKBounded(switchAllowed, initialVehicleIds, fleetManager, insertionCostsCalculator,
+                scoringFunction, k, queues, unassignedJobs, badJobs, vrp, null);
+    }
+
+    static ScoredJob getBestWithKBounded(boolean switchAllowed, Set<String> initialVehicleIds, VehicleFleetManager fleetManager,
+                                         JobInsertionCostsCalculator insertionCostsCalculator, RegretKScoringFunction scoringFunction,
+                                         int k, BoundedInsertionQueue[] queues, Collection<Job> unassignedJobs,
+                                         List<ScoredJob> badJobs, VehicleRoutingProblem vrp, EmptyRouteCache emptyRouteCache) {
         ScoredJob bestScoredJob = null;
         int effectiveK = (k <= 0) ? Integer.MAX_VALUE : k;
 
         for (Job j : unassignedJobs) {
-            BoundedInsertionQueue queue = queues[vrp.getJobIndex(j)];
+            int jobIndex = vrp.getJobIndex(j);
+            BoundedInsertionQueue queue = queues[jobIndex];
             RegretKAlternatives alternatives = new RegretKAlternatives();
             List<String> failedConstraintNames = new ArrayList<>();
 
@@ -443,8 +540,15 @@ class InsertionDataUpdater {
             }
 
             // Consider empty route (new vehicle)
-            VehicleRoute emptyRoute = VehicleRoute.emptyRoute();
-            InsertionData emptyRouteData = insertionCostsCalculator.getInsertionData(emptyRoute, j, null, -1, null, Double.MAX_VALUE);
+            VehicleRoute emptyRoute;
+            InsertionData emptyRouteData;
+            if (emptyRouteCache != null && emptyRouteCache.isCacheable(jobIndex)) {
+                emptyRouteData = emptyRouteCache.getOrCompute(jobIndex, j, fleetManager, insertionCostsCalculator);
+                emptyRoute = emptyRouteCache.getRoute(jobIndex);
+            } else {
+                emptyRoute = VehicleRoute.emptyRoute();
+                emptyRouteData = insertionCostsCalculator.getInsertionData(emptyRoute, j, null, -1, null, Double.MAX_VALUE);
+            }
             if (!(emptyRouteData instanceof InsertionData.NoInsertionFound)) {
                 alternatives.add(emptyRouteData, emptyRoute);
             } else {
