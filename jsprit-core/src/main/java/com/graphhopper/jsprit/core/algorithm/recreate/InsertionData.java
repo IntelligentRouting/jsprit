@@ -23,6 +23,7 @@ import com.graphhopper.jsprit.core.problem.vehicle.Vehicle;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 
 /**
  * Data object that collects insertion information. It collects insertionCosts, insertionIndeces, vehicle and driver to be employed
@@ -87,17 +88,22 @@ public class InsertionData {
 
     private InsertionCostBreakdown costBreakdown;
 
-    private List<Event> events = new ArrayList<Event>();
+    private Supplier<InsertionCostBreakdown> costBreakdownSupplier;
+
+    private List<Event> events;
 
     private TimeWindow selectedTimeWindow;
 
     private TimeWindow selectedPickupTimeWindow;
 
     List<Event> getEvents() {
+        if (events == null) {
+            events = new ArrayList<>(3);
+        }
         return events;
     }
 
-    private List<String> reasons = new ArrayList<>();
+    private List<String> reasons;
 
     /**
      * @return the additionalTime
@@ -107,10 +113,16 @@ public class InsertionData {
     }
 
     public void addFailedConstrainName(String name) {
+        if (reasons == null) {
+            reasons = new ArrayList<>(2);
+        }
         reasons.add(name);
     }
 
     public List<String> getFailedConstraintNames() {
+        if (reasons == null) {
+            reasons = new ArrayList<>(2);
+        }
         return reasons;
     }
 
@@ -222,6 +234,10 @@ public class InsertionData {
     }
 
     public InsertionCostBreakdown getCostBreakdown() {
+        if (costBreakdown == null && costBreakdownSupplier != null) {
+            costBreakdown = costBreakdownSupplier.get();
+            costBreakdownSupplier = null;
+        }
         return costBreakdown;
     }
 
@@ -232,6 +248,12 @@ public class InsertionData {
      */
     public void setCostBreakdown(InsertionCostBreakdown costBreakdown) {
         this.costBreakdown = costBreakdown;
+        this.costBreakdownSupplier = null;
+    }
+
+    void setCostBreakdownSupplier(Supplier<InsertionCostBreakdown> supplier) {
+        this.costBreakdown = null;
+        this.costBreakdownSupplier = supplier;
     }
 
 
