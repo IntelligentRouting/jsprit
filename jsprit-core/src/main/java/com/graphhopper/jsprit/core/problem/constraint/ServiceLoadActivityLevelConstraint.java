@@ -62,13 +62,14 @@ public class ServiceLoadActivityLevelConstraint implements HardActivityConstrain
         }
         if (newAct instanceof TourActivity.JobActivity) {
             Job j = ((TourActivity.JobActivity) newAct).getJob();
+            Capacity vehicleCap = iFacts.getNewVehicle().getType().getCapacityDimensions();
             if (j.isDeliveredToVehicleEnd()) {
-                if (!Capacity.addup(newAct.getSize(), futureMaxLoad).isLessOrEqual(iFacts.getNewVehicle().getType().getCapacityDimensions())) {
+                if (!Capacity.addupIsLessOrEqual(newAct.getSize(), futureMaxLoad, vehicleCap)) {
                     return ConstraintsStatus.NOT_FULFILLED;
                 }
             }
             if (j.isPickedUpAtVehicleStart()) {
-                if (!Capacity.addup(Capacity.invert(newAct.getSize()), prevMaxLoad).isLessOrEqual(iFacts.getNewVehicle().getType().getCapacityDimensions())) {
+                if (!Capacity.subtractIsLessOrEqual(prevMaxLoad, newAct.getSize(), vehicleCap)) {
                     return ConstraintsStatus.NOT_FULFILLED_BREAK;
                 }
             }

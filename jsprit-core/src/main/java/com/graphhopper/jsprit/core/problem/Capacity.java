@@ -60,6 +60,54 @@ public class Capacity {
     }
 
     /**
+     * Returns true if {@code cap1 + cap2 <= limit} across every capacity dimension,
+     * without allocating an intermediate {@link Capacity} instance.
+     *
+     * @throws NullPointerException if any argument is null
+     */
+    public static boolean addupIsLessOrEqual(Capacity cap1, Capacity cap2, Capacity limit) {
+        if (cap1 == null || cap2 == null || limit == null) throw new NullPointerException("arguments must not be null");
+        int[] a = cap1.dimensions;
+        int[] b = cap2.dimensions;
+        int[] c = limit.dimensions;
+        int aLen = a.length;
+        int bLen = b.length;
+        int cLen = c.length;
+        int maxDim = Math.max(Math.max(aLen, bLen), cLen);
+        for (int i = 0; i < maxDim; i++) {
+            int va = i < aLen ? a[i] : 0;
+            int vb = i < bLen ? b[i] : 0;
+            int vc = i < cLen ? c[i] : 0;
+            if (va + vb > vc) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Returns true if {@code cap - cap2subtract <= limit} across every capacity dimension,
+     * without allocating intermediate {@link Capacity} instances.
+     *
+     * @throws NullPointerException if any argument is null
+     */
+    public static boolean subtractIsLessOrEqual(Capacity cap, Capacity cap2subtract, Capacity limit) {
+        if (cap == null || cap2subtract == null || limit == null) throw new NullPointerException("arguments must not be null");
+        int[] a = cap.dimensions;
+        int[] b = cap2subtract.dimensions;
+        int[] c = limit.dimensions;
+        int aLen = a.length;
+        int bLen = b.length;
+        int cLen = c.length;
+        int maxDim = Math.max(Math.max(aLen, bLen), cLen);
+        for (int i = 0; i < maxDim; i++) {
+            int va = i < aLen ? a[i] : 0;
+            int vb = i < bLen ? b[i] : 0;
+            int vc = i < cLen ? c[i] : 0;
+            if (va - vb > vc) return false;
+        }
+        return true;
+    }
+
+    /**
      * Subtracts cap2subtract from cap and returns the resulting Capacity.
      *
      * @param cap          capacity to be subtracted from
