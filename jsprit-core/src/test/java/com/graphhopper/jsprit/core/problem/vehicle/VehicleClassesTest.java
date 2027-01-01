@@ -84,6 +84,24 @@ class VehicleClassesTest {
     }
 
     @Test
+    void classOfFallsBackSafelyForForeignVehicleWithSameIndex() {
+        VehicleImpl a = vehicle("a", 0, "x"), b = vehicle("b", 10, "y");
+        VehicleRoutingProblem vrp1 = VehicleRoutingProblem.Builder.newInstance().addVehicle(a).addVehicle(b)
+            .addJob(Service.Builder.newInstance("s1").setLocation(Location.newInstance(1, 1)).build()).build();
+        // Separate VRP assigns index 1 to a different vehicle with b's key/location
+        VehicleImpl foreign = vehicle("foreign", 10, "y");
+        VehicleRoutingProblem.Builder.newInstance().addVehicle(foreign)
+            .addJob(Service.Builder.newInstance("s2").setLocation(Location.newInstance(1, 1)).build()).build();
+        assertEquals(a.getIndex(), foreign.getIndex());
+
+        VehicleClasses byKey = VehicleClasses.by(vrp1.getVehicles(), VehicleClassesTest::scheduleKey);
+        assertEquals(byKey.classOf(b), byKey.classOf(foreign));
+
+        VehicleClasses byTypeKey = VehicleClasses.byTypeKey(vrp1);
+        assertEquals(byTypeKey.classOf(b), byTypeKey.classOf(foreign));
+    }
+
+    @Test
     void problemFleetDefaultIgnoresUnusedSkillsAndDistinctTypeIdsWithSameAttributes() {
         VehicleTypeImpl t1 = VehicleTypeImpl.Builder.newInstance("type-1").addCapacityDimension(0, 100).setCostPerDistance(0.5).build();
         VehicleTypeImpl t2 = VehicleTypeImpl.Builder.newInstance("type-2").addCapacityDimension(0, 100).setCostPerDistance(0.5).build();

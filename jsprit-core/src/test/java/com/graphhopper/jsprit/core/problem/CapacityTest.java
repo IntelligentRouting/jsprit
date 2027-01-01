@@ -429,4 +429,32 @@ class CapacityTest {
         Capacity cap2 = Capacity.Builder.newInstance().addDimension(0, 10).addDimension(2, 1000).addDimension(1, 100).build();
         assertTrue(cap1.equals(cap2));
     }
+
+    @Test
+    void addupIsLessOrEqualMatchesAddupAndCompare() {
+        Capacity a = Capacity.Builder.newInstance().addDimension(0, 4).addDimension(1, 10).build();
+        Capacity b = Capacity.Builder.newInstance().addDimension(0, 6).addDimension(2, 5).build();
+        Capacity ok = Capacity.Builder.newInstance().addDimension(0, 10).addDimension(1, 10).addDimension(2, 5).build();
+        Capacity tooSmall = Capacity.Builder.newInstance().addDimension(0, 10).addDimension(1, 10).addDimension(2, 4).build();
+
+        assertTrue(Capacity.addupIsLessOrEqual(a, b, ok));
+        assertFalse(Capacity.addupIsLessOrEqual(a, b, tooSmall));
+        assertThrows(NullPointerException.class, () -> Capacity.addupIsLessOrEqual(null, b, ok));
+        assertThrows(NullPointerException.class, () -> Capacity.addupIsLessOrEqual(a, null, ok));
+        assertThrows(NullPointerException.class, () -> Capacity.addupIsLessOrEqual(a, b, null));
+    }
+
+    @Test
+    void subtractIsLessOrEqualMatchesInvertAddupAndCompare() {
+        Capacity load = Capacity.Builder.newInstance().addDimension(0, 5).addDimension(1, 10).build();
+        Capacity negativeDeliverySize = Capacity.Builder.newInstance().addDimension(0, -3).addDimension(1, -4).build();
+        Capacity ok = Capacity.Builder.newInstance().addDimension(0, 8).addDimension(1, 14).build();
+        Capacity tooSmall = Capacity.Builder.newInstance().addDimension(0, 8).addDimension(1, 13).build();
+
+        assertTrue(Capacity.subtractIsLessOrEqual(load, negativeDeliverySize, ok));
+        assertFalse(Capacity.subtractIsLessOrEqual(load, negativeDeliverySize, tooSmall));
+        assertThrows(NullPointerException.class, () -> Capacity.subtractIsLessOrEqual(null, negativeDeliverySize, ok));
+        assertThrows(NullPointerException.class, () -> Capacity.subtractIsLessOrEqual(load, null, ok));
+        assertThrows(NullPointerException.class, () -> Capacity.subtractIsLessOrEqual(load, negativeDeliverySize, null));
+    }
 }

@@ -22,6 +22,7 @@ import com.graphhopper.jsprit.core.problem.VehicleRoutingProblem;
 import com.graphhopper.jsprit.core.problem.constraint.DependencyType;
 import com.graphhopper.jsprit.core.problem.job.Job;
 import com.graphhopper.jsprit.core.problem.solution.route.VehicleRoute;
+import com.graphhopper.jsprit.core.problem.vehicle.Vehicle;
 import com.graphhopper.jsprit.core.problem.vehicle.VehicleFleetManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -157,6 +158,10 @@ public class RegretInsertionFast extends AbstractInsertionStrategy {
         // Use BoundedInsertionQueue instead of TreeSet - O(R) per job instead of O(n*R)
         BoundedInsertionQueue[] queues = new BoundedInsertionQueue[vrp.getJobs().values().size() + 2];
 
+        // Per-pass cache of empty-route insertion costs (disabled if listeners vary empty-route costs per insertion)
+        InsertionDataUpdater.EmptyRouteCache emptyRouteCache = InsertionDataUpdater.hasDynamicEmptyRouteCosts(getListeners())
+                ? null : new InsertionDataUpdater.EmptyRouteCache(queues.length, dependencyTypes);
+
         // Affected-job tracker for incremental updates
         AffectedJobTracker tracker = affectedJobTrackingEnabled ? new AffectedJobTracker(vrp) : null;
 
@@ -179,17 +184,21 @@ public class RegretInsertionFast extends AbstractInsertionStrategy {
 
             ScoredJob bestScoredJob;
             if (regretKScoringFunction != null && regretK != 2) {
-                bestScoredJob = InsertionDataUpdater.getBestWithKBounded(switchAllowed, initialVehicleIds, fleetManager, insertionCostsCalculator, regretKScoringFunction, regretK, queues, jobs, badJobList, vrp);
+                bestScoredJob = InsertionDataUpdater.getBestWithKBounded(switchAllowed, initialVehicleIds, fleetManager, insertionCostsCalculator, regretKScoringFunction, regretK, queues, jobs, badJobList, vrp, emptyRouteCache);
             } else {
-                bestScoredJob = InsertionDataUpdater.getBestBounded(switchAllowed, initialVehicleIds, fleetManager, insertionCostsCalculator, regretScoringFunction, queues, jobs, badJobList, vrp);
+                bestScoredJob = InsertionDataUpdater.getBestBounded(switchAllowed, initialVehicleIds, fleetManager, insertionCostsCalculator, regretScoringFunction, queues, jobs, badJobList, vrp, emptyRouteCache);
             }
 
             if (bestScoredJob != null) {
                 boolean isNewRoute = bestScoredJob.isNewRoute();
+                Vehicle prevVehicle = isNewRoute ? null : bestScoredJob.getRoute().getVehicle();
                 if (isNewRoute) {
                     routes.add(bestScoredJob.getRoute());
                 }
                 insertJob(bestScoredJob.getJob(), bestScoredJob.getInsertionData(), bestScoredJob.getRoute());
+                if (emptyRouteCache != null && !isNewRoute && bestScoredJob.getRoute().getVehicle() != prevVehicle) {
+                    emptyRouteCache.invalidate();
+                }
                 jobs.remove(bestScoredJob.getJob());
                 lastModified = bestScoredJob.getRoute();
 

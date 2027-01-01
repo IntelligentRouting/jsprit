@@ -43,6 +43,32 @@ class SoftRouteConstraintManager implements SoftRouteConstraint {
         return view;
     }
 
+    int size() {
+        return softConstraints.size();
+    }
+
+    /**
+     * Evaluates every constraint once and writes the per-constraint values into {@code perConstraint},
+     * returning the same sum as {@link #getCostsBreakdown(JobInsertionContext)}.
+     */
+    double getCosts(JobInsertionContext insertionContext, double[] perConstraint) {
+        double total = 0.0;
+        for (int i = 0, n = softConstraints.size(); i < n; i++) {
+            double cost = softConstraints.get(i).getCosts(insertionContext);
+            perConstraint[i] = cost;
+            if (cost != 0) total += cost;
+        }
+        return total;
+    }
+
+    InsertionCostBreakdown breakdownOf(double[] perConstraint) {
+        InsertionCostBreakdown breakdown = new InsertionCostBreakdown();
+        for (int i = 0, n = softConstraints.size(); i < n; i++) {
+            if (perConstraint[i] != 0) breakdown.add(breakdownNames.get(i), perConstraint[i]);
+        }
+        return breakdown;
+    }
+
     @Override
     public double getCosts(JobInsertionContext insertionContext) {
         double sumCosts = 0.0;

@@ -58,6 +58,7 @@
 
     <modules>
         <module>jsprit-core</module>
+        <module>jsprit-fast</module>
         <module>jsprit-analysis</module>
     </modules>
 

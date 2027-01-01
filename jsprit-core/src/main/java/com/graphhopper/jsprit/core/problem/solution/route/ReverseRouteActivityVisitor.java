@@ -21,45 +21,41 @@ import com.graphhopper.jsprit.core.problem.solution.route.activity.ReverseActivi
 import com.graphhopper.jsprit.core.problem.solution.route.activity.TourActivity;
 
 import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Iterator;
+import java.util.List;
 
 
 public class ReverseRouteActivityVisitor implements RouteVisitor {
 
-    private Collection<ReverseActivityVisitor> visitors = new ArrayList<ReverseActivityVisitor>();
+    private final List<ReverseActivityVisitor> visitors = new ArrayList<>();
 
     @Override
     public void visit(VehicleRoute route) {
         if (visitors.isEmpty()) return;
         if (route.isEmpty()) return;
         begin(route);
-        Iterator<TourActivity> revIterator = route.getTourActivities().reverseActivityIterator();
-        while (revIterator.hasNext()) {
-            TourActivity act = revIterator.next();
-            visit(act);
+        List<TourActivity> activities = route.getTourActivities().getActivities();
+        for (int i = activities.size() - 1; i >= 0; i--) {
+            visit(activities.get(i));
         }
         finish(route);
     }
 
     private void finish(VehicleRoute route) {
-        for (ReverseActivityVisitor visitor : visitors) {
-            visitor.finish();
+        for (int i = 0, n = visitors.size(); i < n; i++) {
+            visitors.get(i).finish();
         }
-
     }
 
     private void visit(TourActivity act) {
-        for (ReverseActivityVisitor visitor : visitors) {
-            visitor.visit(act);
+        for (int i = 0, n = visitors.size(); i < n; i++) {
+            visitors.get(i).visit(act);
         }
     }
 
     private void begin(VehicleRoute route) {
-        for (ReverseActivityVisitor visitor : visitors) {
-            visitor.begin(route);
+        for (int i = 0, n = visitors.size(); i < n; i++) {
+            visitors.get(i).begin(route);
         }
-
     }
 
     public void addActivityVisitor(ReverseActivityVisitor activityVisitor) {
