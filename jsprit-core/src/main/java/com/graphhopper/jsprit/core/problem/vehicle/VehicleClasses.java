@@ -88,6 +88,54 @@ public abstract class VehicleClasses {
         return new ByKey(vehicles, key);
     }
 
+    /**
+     * Lock-free, zero-unboxing open-addressed identity lookup table from {@link Vehicle} instance to class id.
+     * Built once during construction and never mutated, so concurrent reads are thread-safe.
+     */
+    private static final class VehicleIdentityIndex {
+        private final Vehicle[] keys;
+        private final int[] values;
+        private final int mask;
+
+        VehicleIdentityIndex(int expectedSize) {
+            int cap = 8;
+            int minCap = Math.max(8, expectedSize * 4);
+            while (cap < minCap) cap <<= 1;
+            this.keys = new Vehicle[cap];
+            this.values = new int[cap];
+            this.mask = cap - 1;
+        }
+
+        boolean putIfAbsent(Vehicle v, int classId) {
+            int slot = mix(System.identityHashCode(v)) & mask;
+            while (true) {
+                Vehicle existing = keys[slot];
+                if (existing == null) {
+                    keys[slot] = v;
+                    values[slot] = classId;
+                    return true;
+                }
+                if (existing == v) return false;
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        int get(Vehicle v) {
+            int slot = mix(System.identityHashCode(v)) & mask;
+            while (true) {
+                Vehicle existing = keys[slot];
+                if (existing == v) return values[slot];
+                if (existing == null) return -1;
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        private static int mix(int h) {
+            h ^= (h >>> 16);
+            return h * 0x85ebca6b;
+        }
+    }
+
     private static final class ByTypeKey extends VehicleClasses {
 
         private final VehicleRoutingProblem vrp;
@@ -98,12 +146,16 @@ public abstract class VehicleClasses {
 
         private final List<List<Vehicle>> members = new ArrayList<>();
 
+        private final VehicleIdentityIndex identityIndex;
+
         ByTypeKey(VehicleRoutingProblem vrp) {
             this.vrp = vrp;
             int max = 0;
             Map<VehicleTypeKey, Vehicle> byKey = new LinkedHashMap<>();
+            identityIndex = new VehicleIdentityIndex(vrp.getVehicles().size());
             for (Vehicle v : vrp.getVehicles()) {
-                int c = classOf(v);
+                int c = vrp.getVehicleTypeKeyIndex(v.getVehicleTypeIdentifier());
+                identityIndex.putIfAbsent(v, c);
                 max = Math.max(max, c);
                 byKey.putIfAbsent(v.getVehicleTypeIdentifier(), v);
                 while (members.size() <= c) members.add(new ArrayList<>());
@@ -121,6 +173,8 @@ public abstract class VehicleClasses {
 
         @Override
         public int classOf(Vehicle vehicle) {
+            int c = identityIndex.get(vehicle);
+            if (c >= 0) return c;
             return vrp.getVehicleTypeKeyIndex(vehicle.getVehicleTypeIdentifier());
         }
 
@@ -139,17 +193,18 @@ public abstract class VehicleClasses {
 
         private final Function<Vehicle, ?> key;
 
-        private final IdentityHashMap<Vehicle, Integer> classOfVehicle = new IdentityHashMap<>();
-
         private final Map<Object, Integer> classOfKey = new HashMap<>();
 
         private final List<Vehicle> representatives;
 
         private final List<List<Vehicle>> members = new ArrayList<>();
 
+        private final VehicleIdentityIndex identityIndex;
+
         ByKey(Collection<? extends Vehicle> vehicles, Function<Vehicle, ?> key) {
             this.key = key;
             List<Vehicle> reps = new ArrayList<>();
+            identityIndex = new VehicleIdentityIndex(vehicles.size());
             for (Vehicle v : vehicles) {
                 Object k = key.apply(v);
                 Integer c = classOfKey.get(k);
@@ -159,7 +214,9 @@ public abstract class VehicleClasses {
                     reps.add(v);
                     members.add(new ArrayList<>());
                 }
-                if (classOfVehicle.put(v, c) == null) members.get(c).add(v);
+                if (identityIndex.putIfAbsent(v, c)) {
+                    members.get(c).add(v);
+                }
             }
             representatives = Collections.unmodifiableList(reps);
         }
@@ -171,12 +228,12 @@ public abstract class VehicleClasses {
 
         @Override
         public int classOf(Vehicle vehicle) {
-            Integer c = classOfVehicle.get(vehicle);
-            if (c != null) return c;
-            c = classOfKey.get(key.apply(vehicle));
-            if (c == null)
+            int c = identityIndex.get(vehicle);
+            if (c >= 0) return c;
+            Integer byKey = classOfKey.get(key.apply(vehicle));
+            if (byKey == null)
                 throw new IllegalArgumentException("vehicle " + vehicle.getId() + " belongs to no vehicle class: it is not part of the fleet the classes were built from and no vehicle of that fleet has its key");
-            return c;
+            return byKey;
         }
 
         @Override
