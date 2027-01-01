@@ -110,13 +110,10 @@ final class ServiceInsertionCalculator extends AbstractInsertionCalculator {
         /*
         check soft constraints at route level
          */
-        InsertionCostBreakdown routeBreakdown = constraintManager.getRouteCostsBreakdown(insertionContext);
-        double additionalICostsAtRouteLevel = routeBreakdown.getTotal();
+        double[] routeCosts = constraintManager.newRouteCostsScratch();
+        double additionalICostsAtRouteLevel = constraintManager.getRouteCosts(insertionContext, routeCosts);
 
         double accessEgressCosts = additionalAccessEgressCalculator.getCosts(insertionContext);
-        if (accessEgressCosts != 0) {
-            routeBreakdown.add("AccessEgress", accessEgressCosts);
-        }
         additionalICostsAtRouteLevel += accessEgressCosts;
 
         /*
@@ -128,7 +125,7 @@ final class ServiceInsertionCalculator extends AbstractInsertionCalculator {
 
         List<TourActivity> activities = currentRoute.getActivities();
         Scan scan = new Scan(currentRoute, service, activities, start, end, newVehicle, newDriver, newVehicleDepartureTime,
-            routeBreakdown, additionalICostsAtRouteLevel, bestKnownCosts);
+            additionalICostsAtRouteLevel, bestKnownCosts);
         int positions = activities.size() + 1;
         int tasks = parallelScan == null ? 1 : parallelScan.serviceTasks(positions);
         Range best;
@@ -152,7 +149,15 @@ final class ServiceInsertionCalculator extends AbstractInsertionCalculator {
             return emptyInsertionData;
         }
         InsertionData insertionData = new InsertionData(best.bestCost, InsertionData.NO_INDEX, best.insertionIndex, newVehicle, newDriver);
-        insertionData.setCostBreakdown(best.bestBreakdown);
+        InsertionCostBreakdown breakdown = constraintManager.routeBreakdownOf(routeCosts);
+        if (accessEgressCosts != 0) {
+            breakdown.add("AccessEgress", accessEgressCosts);
+        }
+        if (best.bestActCosts.length > 0) {
+            breakdown.merge(constraintManager.activityBreakdownOf(best.bestActCosts));
+        }
+        breakdown.add("ActivityInsertion", best.bestTransportCost);
+        insertionData.setCostBreakdown(breakdown);
         insertionData.setSelectedTimeWindow(best.bestTimeWindow);
         deliveryAct2Insert.setTheoreticalEarliestOperationStartTime(best.bestTimeWindow.getStart());
         deliveryAct2Insert.setTheoreticalLatestOperationStartTime(best.bestTimeWindow.getEnd());
@@ -165,7 +170,7 @@ final class ServiceInsertionCalculator extends AbstractInsertionCalculator {
     /** What every range of one service evaluation shares, all of it read-only while the ranges run. */
     private record Scan(VehicleRoute route, Service service, List<TourActivity> activities, Start start, End end,
                         Vehicle vehicle, Driver driver, double departureTime,
-                        InsertionCostBreakdown routeBreakdown, double additionalICostsAtRouteLevel, double bestKnownCosts) {
+                        double additionalICostsAtRouteLevel, double bestKnownCosts) {
 
         /**
          * Whether the end times the state manager cached on the route's activities are the times this
@@ -187,10 +192,11 @@ final class ServiceInsertionCalculator extends AbstractInsertionCalculator {
         private final JobInsertionContext insertionContext;
         private final ActivityContext activityContext = new ActivityContext();
         private final double[] actCosts;
+        final double[] bestActCosts;
 
         final Collection<HardConstraint> failedActivityConstraints = new ArrayList<>();
         double bestCost;
-        InsertionCostBreakdown bestBreakdown = null;
+        double bestTransportCost;
         TimeWindow bestTimeWindow = null;
         int insertionIndex = InsertionData.NO_INDEX;
         /** The position at which every time window answered NOT_FULFILLED_BREAK and the loop stopped, or -1. */
@@ -207,6 +213,7 @@ final class ServiceInsertionCalculator extends AbstractInsertionCalculator {
             this.insertionContext = new JobInsertionContext(s.route, s.service, s.vehicle, s.driver, s.departureTime);
             insertionContext.getAssociatedActivities().add(deliveryAct2Insert);
             this.actCosts = constraintManager.newActivityCostsScratch();
+            this.bestActCosts = this.actCosts.length == 0 ? this.actCosts : new double[this.actCosts.length];
         }
 
         /** Merges the ranges in position order into the first one, exactly as the sequential loop would have seen them. */
@@ -217,7 +224,10 @@ final class ServiceInsertionCalculator extends AbstractInsertionCalculator {
                 merged.failedActivityConstraints.addAll(other.failedActivityConstraints);
                 if (other.insertionIndex != InsertionData.NO_INDEX && other.bestCost < merged.bestCost) {
                     merged.bestCost = other.bestCost;
-                    merged.bestBreakdown = other.bestBreakdown;
+                    merged.bestTransportCost = other.bestTransportCost;
+                    if (merged.bestActCosts.length > 0) {
+                        System.arraycopy(other.bestActCosts, 0, merged.bestActCosts, 0, merged.bestActCosts.length);
+                    }
                     merged.bestTimeWindow = other.bestTimeWindow;
                     merged.insertionIndex = other.insertionIndex;
                 }
@@ -271,11 +281,10 @@ final class ServiceInsertionCalculator extends AbstractInsertionCalculator {
                             bestCost = totalCost;
                             insertionIndex = actIndex;
                             bestTimeWindow = timeWindow;
-                            // Build complete breakdown for this position
-                            bestBreakdown = new InsertionCostBreakdown();
-                            bestBreakdown.merge(s.routeBreakdown);
-                            bestBreakdown.merge(constraintManager.activityBreakdownOf(actCosts));
-                            bestBreakdown.add("ActivityInsertion", additionalTransportationCosts);
+                            bestTransportCost = additionalTransportationCosts;
+                            if (actCosts.length > 0) {
+                                System.arraycopy(actCosts, 0, bestActCosts, 0, actCosts.length);
+                            }
                         }
                         not_fulfilled_break = false;
                     } else if (status.equals(ConstraintsStatus.NOT_FULFILLED)) {

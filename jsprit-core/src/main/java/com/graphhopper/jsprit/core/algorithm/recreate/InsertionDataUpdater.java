@@ -205,14 +205,16 @@ class InsertionDataUpdater {
 
             // Find best insertion for this route (across all relevant vehicles)
             InsertionData bestForRoute = null;
+            double bestCost = Double.MAX_VALUE;
             for (Vehicle v : relevantVehicles) {
                 double depTime = v.getEarliestDeparture();
-                InsertionData iData = insertionCostsCalculator.getInsertionData(route, unassignedJob, v, depTime, route.getDriver(), Double.MAX_VALUE);
+                InsertionData iData = insertionCostsCalculator.getInsertionData(route, unassignedJob, v, depTime, route.getDriver(), bestCost);
                 if (iData instanceof InsertionData.NoInsertionFound) {
                     continue;
                 }
-                if (bestForRoute == null || iData.getInsertionCost() < bestForRoute.getInsertionCost()) {
+                if (iData.getInsertionCost() < bestCost) {
                     bestForRoute = iData;
+                    bestCost = iData.getInsertionCost();
                 }
             }
 
@@ -285,14 +287,16 @@ class InsertionDataUpdater {
         }
 
         InsertionData bestForRoute = null;
+        double bestCost = Double.MAX_VALUE;
         for (Vehicle v : relevantVehicles) {
             double depTime = v.getEarliestDeparture();
-            InsertionData iData = calculator.getInsertionData(route, job, v, depTime, route.getDriver(), Double.MAX_VALUE);
+            InsertionData iData = calculator.getInsertionData(route, job, v, depTime, route.getDriver(), bestCost);
             if (iData instanceof InsertionData.NoInsertionFound) {
                 continue;
             }
-            if (bestForRoute == null || iData.getInsertionCost() < bestForRoute.getInsertionCost()) {
+            if (iData.getInsertionCost() < bestCost) {
                 bestForRoute = iData;
+                bestCost = iData.getInsertionCost();
             }
         }
         return bestForRoute;
