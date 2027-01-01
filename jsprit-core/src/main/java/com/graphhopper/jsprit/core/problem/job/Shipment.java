@@ -435,7 +435,11 @@ public class Shipment extends AbstractJob {
      * @return time-window of delivery
      */
     public TimeWindow getDeliveryTimeWindow() {
-        return deliveryTimeWindows.getTimeWindows().iterator().next();
+        Collection<TimeWindow> tws = deliveryTimeWindows.getTimeWindows();
+        if (tws instanceof List) {
+            return ((List<TimeWindow>) tws).get(0);
+        }
+        return tws.iterator().next();
     }
 
     public Collection<TimeWindow> getDeliveryTimeWindows() {
@@ -448,7 +452,11 @@ public class Shipment extends AbstractJob {
      * @return time-window of pickup
      */
     public TimeWindow getPickupTimeWindow() {
-        return pickupTimeWindows.getTimeWindows().iterator().next();
+        Collection<TimeWindow> tws = pickupTimeWindows.getTimeWindows();
+        if (tws instanceof List) {
+            return ((List<TimeWindow>) tws).get(0);
+        }
+        return tws.iterator().next();
     }
 
     public Collection<TimeWindow> getPickupTimeWindows() {

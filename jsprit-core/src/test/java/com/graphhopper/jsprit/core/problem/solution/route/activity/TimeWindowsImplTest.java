@@ -20,13 +20,31 @@ package com.graphhopper.jsprit.core.problem.solution.route.activity;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import java.util.Collection;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Created by schroeder on 18/12/15.
  */
 @DisplayName("Time Windows Impl Test")
 class TimeWindowsImplTest {
+
+    @Test
+    @DisplayName("Cached unmodifiable List view reflects added windows and rejects mutation")
+    void cachedUnmodifiableListViewWorks() {
+        TimeWindowsImpl tws = new TimeWindowsImpl();
+        Collection<TimeWindow> view1 = tws.getTimeWindows();
+        tws.add(TimeWindow.newInstance(0, 50));
+        tws.add(TimeWindow.newInstance(60, 100));
+        Collection<TimeWindow> view2 = tws.getTimeWindows();
+
+        assertSame(view1, view2);
+        assertInstanceOf(List.class, view2);
+        assertEquals(2, view2.size());
+        assertThrows(UnsupportedOperationException.class, () -> view2.add(TimeWindow.newInstance(110, 120)));
+    }
 
     @Test
     @DisplayName("Overlapping TW _ should Throw Exception")

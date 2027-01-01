@@ -342,7 +342,11 @@ public class Service extends AbstractJob {
      *
      */
     public TimeWindow getTimeWindow() {
-        return timeWindows.getTimeWindows().iterator().next();
+        Collection<TimeWindow> tws = timeWindows.getTimeWindows();
+        if (tws instanceof List) {
+            return ((List<TimeWindow>) tws).get(0);
+        }
+        return tws.iterator().next();
     }
 
     /**

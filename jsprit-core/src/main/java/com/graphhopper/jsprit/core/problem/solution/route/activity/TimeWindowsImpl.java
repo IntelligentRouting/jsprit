@@ -21,16 +21,20 @@ package com.graphhopper.jsprit.core.problem.solution.route.activity;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
 
 /**
  * Created by schroeder on 26/05/15.
  */
 public class TimeWindowsImpl implements TimeWindows {
 
-    private Collection<TimeWindow> timeWindows = new ArrayList<TimeWindow>();
+    private final List<TimeWindow> timeWindows = new ArrayList<>();
+
+    private final List<TimeWindow> unmodifiableView = Collections.unmodifiableList(timeWindows);
 
     public void add(TimeWindow timeWindow){
-        for(TimeWindow tw : timeWindows){
+        for (int i = 0, n = timeWindows.size(); i < n; i++) {
+            TimeWindow tw = timeWindows.get(i);
             if(timeWindow.getStart() > tw.getStart() && timeWindow.getStart() < tw.getEnd()){
                 throw new IllegalArgumentException("time-windows cannot overlap each other. overlap: " + tw + ", " + timeWindow);
             }
@@ -45,7 +49,7 @@ public class TimeWindowsImpl implements TimeWindows {
     }
 
     public Collection<TimeWindow> getTimeWindows() {
-        return Collections.unmodifiableCollection(timeWindows);
+        return unmodifiableView;
     }
 
     @Override
