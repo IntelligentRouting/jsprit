@@ -244,11 +244,14 @@ public class ConstraintManager implements HardActivityConstraint, HardRouteConst
         return softRouteConstraintManager.getCostsBreakdown(context);
     }
 
+    private static final double[] EMPTY_COSTS = new double[0];
+
     /**
      * A scratch array for {@link #getRouteCosts(JobInsertionContext, double[])}: one slot per soft route constraint.
      */
     public double[] newRouteCostsScratch() {
-        return new double[softRouteConstraintManager.size()];
+        int size = softRouteConstraintManager.size();
+        return size == 0 ? EMPTY_COSTS : new double[size];
     }
 
     /**
@@ -269,7 +272,8 @@ public class ConstraintManager implements HardActivityConstraint, HardRouteConst
      * the calculators are shared between threads, so it must not be a field of theirs.
      */
     public double[] newActivityCostsScratch() {
-        return new double[softActivityConstraintManager.size()];
+        int size = softActivityConstraintManager.size();
+        return size == 0 ? EMPTY_COSTS : new double[size];
     }
 
     /**
