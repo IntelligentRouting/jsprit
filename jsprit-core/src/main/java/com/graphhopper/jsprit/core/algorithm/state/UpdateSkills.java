@@ -41,20 +41,25 @@ public class UpdateSkills implements StateUpdater, ActivityVisitor {
     @Override
     public void begin(VehicleRoute route) {
         this.route = route;
-        skillBuilder = Skills.Builder.newInstance();
+        skillBuilder = null;
     }
 
     @Override
     public void visit(TourActivity activity) {
         if (activity instanceof TourActivity.JobActivity) {
             Skills skills = ((TourActivity.JobActivity) activity).getJob().getRequiredSkills();
-            skillBuilder.addAllSkills(skills.values());
+            if (!skills.isEmpty()) {
+                if (skillBuilder == null) {
+                    skillBuilder = Skills.Builder.newInstance();
+                }
+                skillBuilder.addAllSkills(skills);
+            }
         }
     }
 
     @Override
     public void finish() {
-        Skills skills = skillBuilder.build();
+        Skills skills = (skillBuilder == null) ? Skills.empty() : skillBuilder.build();
         statesManager.putTypedInternalRouteState(route, InternalStates.SKILLS, skills);
     }
 }
