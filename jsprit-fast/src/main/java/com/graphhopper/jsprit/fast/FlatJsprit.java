@@ -1,0 +1,457 @@
+/*
+ * Licensed to GraphHopper GmbH under one or more contributor
+ * license agreements. See the NOTICE file distributed with this work for
+ * additional information regarding copyright ownership.
+ *
+ * GraphHopper GmbH licenses this file to you under the Apache License,
+ * Version 2.0 (the "License"); you may not use this file except in
+ * compliance with the License. You may obtain a copy of the License at
+ *
+ *       http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.graphhopper.jsprit.fast;
+
+import com.graphhopper.jsprit.core.algorithm.SearchStrategy;
+import com.graphhopper.jsprit.core.algorithm.SearchStrategyManager;
+import com.graphhopper.jsprit.core.algorithm.VehicleRoutingAlgorithm;
+import com.graphhopper.jsprit.core.algorithm.acceptor.SolutionAcceptor;
+import com.graphhopper.jsprit.core.algorithm.box.Jsprit;
+import com.graphhopper.jsprit.core.algorithm.listener.AlgorithmEndsListener;
+import com.graphhopper.jsprit.core.algorithm.listener.AlgorithmEventListener;
+import com.graphhopper.jsprit.core.algorithm.listener.AlgorithmStartsListener;
+import com.graphhopper.jsprit.core.algorithm.listener.VehicleRoutingAlgorithmListener;
+import com.graphhopper.jsprit.core.algorithm.recreate.ActivityInsertionCostsCalculator;
+import com.graphhopper.jsprit.core.algorithm.ruin.JobFilter;
+import com.graphhopper.jsprit.core.algorithm.state.StateManager;
+import com.graphhopper.jsprit.core.algorithm.termination.PrematureAlgorithmTermination;
+import com.graphhopper.jsprit.core.algorithm.termination.TimeTermination;
+import com.graphhopper.jsprit.core.problem.VehicleRoutingProblem;
+import com.graphhopper.jsprit.core.problem.constraint.ConstraintManager;
+import com.graphhopper.jsprit.core.problem.solution.SolutionCostCalculator;
+import com.graphhopper.jsprit.core.problem.solution.VehicleRoutingProblemSolution;
+import com.graphhopper.jsprit.core.problem.solution.spec.SolutionSpec;
+import com.graphhopper.jsprit.core.problem.vehicle.VehicleFleetManager;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
+import java.util.Properties;
+import java.util.Random;
+
+/**
+ * Entry point for the compiled flat-array ALNS fast path over standard jsprit problems.
+ * <p>
+ * Mirrors {@link Jsprit}: in {@link Mode#AUTO} (the default), eligible problems run on the
+ * zero-allocation {@link FlatVrpSearch} engine while problems using custom constraints,
+ * state updaters, activity costs, time-dependent transport costs, or per-iteration listeners
+ * transparently fall back to {@link Jsprit.Builder}.
+ */
+public final class FlatJsprit {
+
+    private static final Logger logger = LoggerFactory.getLogger(FlatJsprit.class);
+
+    private FlatJsprit() {}
+
+    public enum Mode {
+        /** Use the compiled flat engine when eligible; fall back to standard {@link Jsprit} otherwise. */
+        AUTO,
+        /** Require the compiled flat engine; throw {@link UnsupportedOperationException} if ineligible. */
+        STRICT,
+        /** Always delegate to standard {@link Jsprit}. */
+        FALLBACK
+    }
+
+    public static VehicleRoutingAlgorithm createAlgorithm(VehicleRoutingProblem vrp) {
+        return Builder.newInstance(vrp).buildAlgorithm();
+    }
+
+    public static final class Builder {
+
+        private final VehicleRoutingProblem vrp;
+        private final Jsprit.Builder fallbackBuilder;
+        private final Properties properties = new Properties();
+
+        private Mode mode = Mode.AUTO;
+        private int maxLocations = FlatVrpCompiler.DEFAULT_MAX_LOCATIONS;
+        private FlatVrpPolicy policy = FlatVrpPolicy.STANDARD;
+        private Long explicitSeed = null;
+        private Random random = null;
+        private String builderIneligibleReason = null;
+
+        private Builder(VehicleRoutingProblem vrp) {
+            this.vrp = vrp;
+            this.fallbackBuilder = Jsprit.Builder.newInstance(vrp);
+        }
+
+        public static Builder newInstance(VehicleRoutingProblem vrp) {
+            return new Builder(vrp);
+        }
+
+        public Builder setMode(Mode mode) {
+            this.mode = mode == null ? Mode.AUTO : mode;
+            return this;
+        }
+
+        public Builder setMaxLocations(int maxLocations) {
+            this.maxLocations = maxLocations;
+            return this;
+        }
+
+        public Builder setPolicy(FlatVrpPolicy policy) {
+            this.policy = policy == null ? FlatVrpPolicy.STANDARD : policy;
+            return this;
+        }
+
+        public Builder setSeed(long seed) {
+            this.explicitSeed = seed;
+            this.random = new Random(seed);
+            this.fallbackBuilder.setRandom(new Random(seed));
+            return this;
+        }
+
+        public Builder setRandom(Random random) {
+            this.random = random;
+            if (random != null) {
+                this.fallbackBuilder.setRandom(random);
+            }
+            return this;
+        }
+
+        public Builder setProperty(Jsprit.Parameter parameter, String value) {
+            return setProperty(parameter.toString(), value);
+        }
+
+        public Builder setProperty(String key, String value) {
+            properties.setProperty(key, value);
+            fallbackBuilder.setProperty(key, value);
+            return this;
+        }
+
+        public Builder setStateAndConstraintManager(StateManager stateManager, ConstraintManager constraintManager) {
+            fallbackBuilder.setStateAndConstraintManager(stateManager, constraintManager);
+            markIneligible("custom StateManager/ConstraintManager supplied");
+            return this;
+        }
+
+        public Builder setObjectiveFunction(SolutionCostCalculator objectiveFunction) {
+            fallbackBuilder.setObjectiveFunction(objectiveFunction);
+            markIneligible("custom SolutionCostCalculator supplied");
+            return this;
+        }
+
+        public Builder addSearchStrategy(SearchStrategy strategy, double weight) {
+            fallbackBuilder.addSearchStrategy(strategy, weight);
+            markIneligible("custom SearchStrategy supplied");
+            return this;
+        }
+
+        public Builder setVehicleFleetManager(VehicleFleetManager fleetManager) {
+            fallbackBuilder.setVehicleFleetManager(fleetManager);
+            markIneligible("custom VehicleFleetManager supplied");
+            return this;
+        }
+
+        public Builder setJobFilter(JobFilter jobFilter) {
+            fallbackBuilder.setJobFilter(jobFilter);
+            markIneligible("custom JobFilter supplied");
+            return this;
+        }
+
+        public Builder setActivityInsertionCalculator(ActivityInsertionCostsCalculator calculator) {
+            fallbackBuilder.setActivityInsertionCalculator(calculator);
+            markIneligible("custom ActivityInsertionCostsCalculator supplied");
+            return this;
+        }
+
+        public Builder setCustomAcceptor(SolutionAcceptor acceptor) {
+            fallbackBuilder.setCustomAcceptor(acceptor);
+            markIneligible("custom SolutionAcceptor supplied");
+            return this;
+        }
+
+        private void markIneligible(String reason) {
+            if (builderIneligibleReason == null) {
+                builderIneligibleReason = reason;
+            }
+        }
+
+        /**
+         * Inspects whether this builder configuration and VRP are eligible for the flat engine.
+         */
+        public FlatVrpCompiler.EligibilityResult checkEligibility() {
+            if (mode == Mode.FALLBACK) {
+                return FlatVrpCompiler.EligibilityResult.ineligible("mode set to FALLBACK");
+            }
+            if (builderIneligibleReason != null) {
+                return FlatVrpCompiler.EligibilityResult.ineligible(builderIneligibleReason);
+            }
+            return FlatVrpCompiler.checkEligibility(vrp, maxLocations);
+        }
+
+        public VehicleRoutingAlgorithm buildAlgorithm() {
+            if (mode == Mode.FALLBACK) {
+                return fallbackBuilder.buildAlgorithm();
+            }
+            if (builderIneligibleReason != null) {
+                if (mode == Mode.STRICT) {
+                    throw new UnsupportedOperationException("Flat engine ineligible: " + builderIneligibleReason);
+                }
+                logger.debug("FlatJsprit falling back to standard Jsprit: {}", builderIneligibleReason);
+                return fallbackBuilder.buildAlgorithm();
+            }
+
+            FlatVrpModel.Options options = buildOptions();
+            FlatVrpCompiler.CompileResult compiled = FlatVrpCompiler.compile(vrp, options, maxLocations);
+            if (!compiled.eligibility().eligible()) {
+                if (mode == Mode.STRICT) {
+                    throw new UnsupportedOperationException(
+                            "Flat engine ineligible: " + compiled.eligibility().reason());
+                }
+                logger.debug("FlatJsprit falling back to standard Jsprit: {}", compiled.eligibility().reason());
+                return fallbackBuilder.buildAlgorithm();
+            }
+
+            return new FlatVehicleRoutingAlgorithm(
+                    vrp, compiled.compiled(), options, policy, mode, fallbackBuilder);
+        }
+
+        private FlatVrpModel.Options buildOptions() {
+            FlatVrpModel.Options opts = new FlatVrpModel.Options();
+            if (explicitSeed != null) {
+                opts.seed = explicitSeed;
+            } else if (random != null) {
+                opts.seed = random.nextLong();
+            }
+            String iters = properties.getProperty(Jsprit.Parameter.ITERATIONS.toString());
+            if (iters != null) {
+                opts.iterations = Integer.parseInt(iters);
+            }
+            String vehSwitch = properties.getProperty(Jsprit.Parameter.VEHICLE_SWITCH.toString());
+            if (vehSwitch != null) {
+                opts.vehicleSwitch = Boolean.parseBoolean(vehSwitch);
+            }
+            String regretK = properties.getProperty(Jsprit.Parameter.REGRET_K.toString());
+            if (regretK != null && !regretK.equalsIgnoreCase("all")) {
+                opts.regretK = Math.max(2, Integer.parseInt(regretK));
+            }
+            String threshold = properties.getProperty(Jsprit.Parameter.THRESHOLD_INI.toString());
+            if (threshold != null) {
+                opts.threshold = Double.parseDouble(threshold);
+            }
+            String alpha = properties.getProperty(Jsprit.Parameter.THRESHOLD_ALPHA.toString());
+            if (alpha != null) {
+                opts.alpha = Double.parseDouble(alpha);
+            }
+            String noiseProb = properties.getProperty(Jsprit.Parameter.INSERTION_NOISE_PROB.toString());
+            if (noiseProb != null) {
+                opts.noiseProbability = Double.parseDouble(noiseProb);
+            }
+            String noiseLevel = properties.getProperty(Jsprit.Parameter.INSERTION_NOISE_LEVEL.toString());
+            if (noiseLevel != null) {
+                opts.noiseLevel = Double.parseDouble(noiseLevel);
+            }
+            return opts;
+        }
+    }
+
+    /**
+     * {@link VehicleRoutingAlgorithm} backed by {@link FlatVrpSearch}, with transparent
+     * fallback to standard {@link Jsprit} if runtime listeners or unsupported hooks are attached.
+     */
+    public static final class FlatVehicleRoutingAlgorithm extends VehicleRoutingAlgorithm {
+
+        private final VehicleRoutingProblem vrp;
+        private final FlatVrpCompiler.CompiledProblem compiled;
+        private final FlatVrpModel.Options options;
+        private final FlatVrpPolicy policy;
+        private final Mode mode;
+        private final Jsprit.Builder fallbackBuilder;
+
+        private final List<VehicleRoutingAlgorithmListener> attachedListeners = new ArrayList<>();
+        private final List<AlgorithmEventListener> attachedEventListeners = new ArrayList<>();
+        private final List<PrematureAlgorithmTermination> terminations = new ArrayList<>();
+        private final List<VehicleRoutingProblemSolution> addedInitialSolutions = new ArrayList<>();
+        private final List<SolutionSpec> addedInitialSpecs = new ArrayList<>();
+
+        private String runtimeFallbackReason = null;
+        private boolean usedFastPath = false;
+
+        FlatVehicleRoutingAlgorithm(
+                VehicleRoutingProblem vrp,
+                FlatVrpCompiler.CompiledProblem compiled,
+                FlatVrpModel.Options options,
+                FlatVrpPolicy policy,
+                Mode mode,
+                Jsprit.Builder fallbackBuilder) {
+            super(vrp, new SearchStrategyManager());
+            this.vrp = vrp;
+            this.compiled = compiled;
+            this.options = options;
+            this.policy = policy;
+            this.mode = mode;
+            this.fallbackBuilder = fallbackBuilder;
+            super.setMaxIterations(options.iterations);
+        }
+
+        /**
+         * Returns {@code true} if the last {@link #searchSolutions()} call executed on the flat engine.
+         */
+        public boolean usedFastPath() {
+            return usedFastPath;
+        }
+
+        @Override
+        public void setMaxIterations(int maxIterations) {
+            super.setMaxIterations(maxIterations);
+            this.options.iterations = maxIterations;
+        }
+
+        @Override
+        public void addListener(VehicleRoutingAlgorithmListener l) {
+            attachedListeners.add(l);
+            if (!(l instanceof AlgorithmStartsListener || l instanceof AlgorithmEndsListener)) {
+                markRuntimeFallback("per-iteration listener attached: " + l.getClass().getName());
+            }
+        }
+
+        @Override
+        public void addEventListener(AlgorithmEventListener listener) {
+            attachedEventListeners.add(listener);
+            markRuntimeFallback("AlgorithmEventListener attached");
+        }
+
+        @Override
+        public void setPrematureAlgorithmTermination(PrematureAlgorithmTermination termination) {
+            terminations.clear();
+            addTerminationCriterion(termination);
+        }
+
+        @Override
+        public void addTerminationCriterion(PrematureAlgorithmTermination termination) {
+            terminations.add(termination);
+            if (!(termination instanceof TimeTermination)) {
+                markRuntimeFallback("custom PrematureAlgorithmTermination attached: " + termination.getClass().getName());
+            }
+        }
+
+        @Override
+        public void addInitialSolution(VehicleRoutingProblemSolution solution) {
+            addedInitialSolutions.add(solution);
+            markRuntimeFallback("initial solution supplied via addInitialSolution");
+        }
+
+        @Override
+        public void addInitialSolution(SolutionSpec spec) {
+            addedInitialSpecs.add(spec);
+            markRuntimeFallback("initial SolutionSpec supplied via addInitialSolution");
+        }
+
+        private void markRuntimeFallback(String reason) {
+            if (runtimeFallbackReason == null) {
+                runtimeFallbackReason = reason;
+            }
+        }
+
+        @Override
+        public Collection<VehicleRoutingProblemSolution> searchSolutions() {
+            if (runtimeFallbackReason != null) {
+                if (mode == Mode.STRICT) {
+                    throw new UnsupportedOperationException("Flat engine ineligible: " + runtimeFallbackReason);
+                }
+                logger.debug("FlatVehicleRoutingAlgorithm falling back to standard Jsprit: {}", runtimeFallbackReason);
+                usedFastPath = false;
+                return runFallback();
+            }
+
+            usedFastPath = true;
+            List<VehicleRoutingProblemSolution> solutions = new ArrayList<>(1);
+            for (VehicleRoutingAlgorithmListener l : attachedListeners) {
+                if (l instanceof AlgorithmStartsListener starts) {
+                    starts.informAlgorithmStarts(vrp, this, solutions);
+                }
+            }
+
+            FlatVrpPolicy effectivePolicy = terminations.isEmpty() ? policy : wrapWithTimeTermination(policy, terminations);
+            FlatVrpModel.Solution raw = FlatVrpSearch.solve(compiled.model, effectivePolicy);
+            VehicleRoutingProblemSolution materialized = FlatVrpCompiler.materialize(vrp, compiled, raw);
+            solutions.add(materialized);
+
+            for (VehicleRoutingAlgorithmListener l : attachedListeners) {
+                if (l instanceof AlgorithmEndsListener ends) {
+                    ends.informAlgorithmEnds(vrp, solutions);
+                }
+            }
+            return Collections.unmodifiableList(solutions);
+        }
+
+        private Collection<VehicleRoutingProblemSolution> runFallback() {
+            VehicleRoutingAlgorithm fallback = fallbackBuilder.buildAlgorithm();
+            fallback.setMaxIterations(options.iterations);
+            for (VehicleRoutingAlgorithmListener l : attachedListeners) {
+                fallback.addListener(l);
+            }
+            for (AlgorithmEventListener el : attachedEventListeners) {
+                fallback.addEventListener(el);
+            }
+            for (PrematureAlgorithmTermination t : terminations) {
+                fallback.addTerminationCriterion(t);
+            }
+            for (VehicleRoutingProblemSolution sol : addedInitialSolutions) {
+                fallback.addInitialSolution(sol);
+            }
+            for (SolutionSpec spec : addedInitialSpecs) {
+                fallback.addInitialSolution(spec);
+            }
+            return fallback.searchSolutions();
+        }
+
+        private static FlatVrpPolicy wrapWithTimeTermination(
+                FlatVrpPolicy delegate, List<PrematureAlgorithmTermination> terminations) {
+            return new FlatVrpPolicy() {
+                @Override
+                public double insertionCost(FlatVrpModel p, FlatVrpModel.Route r) {
+                    return delegate.insertionCost(p, r);
+                }
+
+                @Override
+                public double insertionCostEmpty(FlatVrpModel p, int vehicle) {
+                    return delegate.insertionCostEmpty(p, vehicle);
+                }
+
+                @Override
+                public double objective(
+                        FlatVrpModel p, FlatVrpModel.Route[] routes, int routeCount,
+                        int[] missing, int missingCount, double defaultCost) {
+                    return delegate.objective(p, routes, routeCount, missing, missingCount, defaultCost);
+                }
+
+                @Override
+                public void onProgress(int percent) {
+                    delegate.onProgress(percent);
+                }
+
+                @Override
+                public boolean shouldStop(int iteration, double candidate, boolean accepted, double best) {
+                    if (delegate.shouldStop(iteration, candidate, accepted, best)) {
+                        return true;
+                    }
+                    for (int i = 0; i < terminations.size(); i++) {
+                        if (terminations.get(i).isPrematureBreak(null)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            };
+        }
+    }
+}

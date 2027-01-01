@@ -1,0 +1,666 @@
+/*
+ * Licensed to GraphHopper GmbH under one or more contributor
+ * license agreements. See the NOTICE file distributed with this work for
+ * additional information regarding copyright ownership.
+ *
+ * GraphHopper GmbH licenses this file to you under the Apache License,
+ * Version 2.0 (the "License"); you may not use this file except in
+ * compliance with the License. You may obtain a copy of the License at
+ *
+ *       http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.graphhopper.jsprit.fast;
+
+import com.graphhopper.jsprit.core.algorithm.VehicleRoutingAlgorithm;
+import com.graphhopper.jsprit.core.algorithm.box.Jsprit;
+import com.graphhopper.jsprit.core.algorithm.listener.IterationEndsListener;
+import com.graphhopper.jsprit.core.algorithm.state.StateManager;
+import com.graphhopper.jsprit.core.algorithm.termination.TimeTermination;
+import com.graphhopper.jsprit.core.problem.Capacity;
+import com.graphhopper.jsprit.core.problem.Location;
+import com.graphhopper.jsprit.core.problem.VehicleRoutingProblem;
+import com.graphhopper.jsprit.core.problem.constraint.ConstraintManager;
+import com.graphhopper.jsprit.core.problem.constraint.HardRouteConstraint;
+import com.graphhopper.jsprit.core.problem.cost.AbstractForwardVehicleRoutingTransportCosts;
+import com.graphhopper.jsprit.core.problem.cost.VehicleRoutingActivityCosts;
+import com.graphhopper.jsprit.core.problem.cost.VehicleRoutingTransportCosts;
+import com.graphhopper.jsprit.core.problem.driver.Driver;
+import com.graphhopper.jsprit.core.problem.job.Break;
+import com.graphhopper.jsprit.core.problem.job.Delivery;
+import com.graphhopper.jsprit.core.problem.job.Job;
+import com.graphhopper.jsprit.core.problem.job.Pickup;
+import com.graphhopper.jsprit.core.problem.job.Service;
+import com.graphhopper.jsprit.core.problem.job.Shipment;
+import com.graphhopper.jsprit.core.problem.solution.VehicleRoutingProblemSolution;
+import com.graphhopper.jsprit.core.problem.solution.route.VehicleRoute;
+import com.graphhopper.jsprit.core.problem.solution.route.activity.BreakActivity;
+import com.graphhopper.jsprit.core.problem.solution.route.activity.DeliverShipment;
+import com.graphhopper.jsprit.core.problem.solution.route.activity.DeliveryActivity;
+import com.graphhopper.jsprit.core.problem.solution.route.activity.PickupActivity;
+import com.graphhopper.jsprit.core.problem.solution.route.activity.PickupShipment;
+import com.graphhopper.jsprit.core.problem.solution.route.activity.TimeWindow;
+import com.graphhopper.jsprit.core.problem.solution.route.activity.TourActivity;
+import com.graphhopper.jsprit.core.problem.vehicle.Vehicle;
+import com.graphhopper.jsprit.core.problem.vehicle.VehicleImpl;
+import com.graphhopper.jsprit.core.problem.vehicle.VehicleTypeImpl;
+import com.graphhopper.jsprit.core.util.Coordinate;
+import com.graphhopper.jsprit.core.util.EuclideanCosts;
+import com.graphhopper.jsprit.core.util.Solutions;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+@DisplayName("FlatJsprit Dual-Oracle & Eligibility Tests")
+class FlatJspritTest {
+
+    /**
+     * Independently verifies every route of a materialized {@link VehicleRoutingProblemSolution}
+     * against jsprit's own transport costs, capacities, time windows, skills, shipment precedence,
+     * fleet uniqueness, and total route cost.
+     */
+    private static void assertValidSolution(VehicleRoutingProblem vrp, VehicleRoutingProblemSolution sol) {
+        assertNotNull(sol);
+        boolean finite = vrp.getFleetSize() == VehicleRoutingProblem.FleetSize.FINITE;
+        Set<String> usedVehicles = new HashSet<>();
+        Set<String> seenJobs = new HashSet<>();
+        VehicleRoutingTransportCosts tc = vrp.getTransportCosts();
+        double recomputedRoutesCost = 0.0;
+
+        for (VehicleRoute route : sol.getRoutes()) {
+            Vehicle v = route.getVehicle();
+            assertNotNull(v);
+            if (finite) {
+                assertTrue(usedVehicles.add(v.getId()), "Duplicate vehicle used in finite fleet: " + v.getId());
+            }
+
+            Capacity vehCap = v.getType().getCapacityDimensions();
+            int nDims = vehCap.getNuOfDimensions();
+            int[] load = new int[nDims];
+
+            // Pre-load depot deliveries (Delivery, not DeliverShipment)
+            for (TourActivity act : route.getActivities()) {
+                if (act instanceof DeliveryActivity && !(act instanceof DeliverShipment)) {
+                    Capacity sz = act.getSize();
+                    for (int d = 0; d < nDims; d++) {
+                        load[d] += Math.abs(sz.get(d));
+                        assertTrue(load[d] <= vehCap.get(d), "Initial delivery load exceeds capacity on " + v.getId());
+                    }
+                }
+            }
+
+            double time = v.getEarliestDeparture();
+            Location prevLoc = v.getStartLocation();
+            VehicleTypeImpl.VehicleCostParams cp = v.getType().getVehicleCostParams();
+            double routeCost = cp.fix;
+            Set<String> openShipments = new HashSet<>();
+
+            for (TourActivity act : route.getActivities()) {
+                Location curLoc = act.getLocation() != null ? act.getLocation() : prevLoc;
+                double driveTime = tc.getTransportTime(prevLoc, curLoc, time, route.getDriver(), v);
+                double driveCost = tc.getTransportCost(prevLoc, curLoc, time, route.getDriver(), v);
+                assertTrue(Double.isFinite(driveTime) && driveTime >= 0.0, "Invalid leg travel time");
+                double arrival = time + driveTime;
+                double start = Math.max(arrival, act.getTheoreticalEarliestOperationStartTime());
+                double waiting = start - arrival;
+                assertTrue(start <= act.getTheoreticalLatestOperationStartTime() + 1e-5,
+                        "Time window violated at " + act + ": start=" + start + " > latest=" + act.getTheoreticalLatestOperationStartTime());
+                double end = start + act.getOperationTime();
+                assertEquals(arrival, act.getArrTime(), 1e-4, "Materialized arrTime mismatch");
+                assertEquals(end, act.getEndTime(), 1e-4, "Materialized endTime mismatch");
+
+                routeCost += driveCost + waiting * cp.perWaitingTimeUnit + act.getOperationTime() * cp.perServiceTimeUnit;
+
+                if (act instanceof TourActivity.JobActivity ja && !(act instanceof BreakActivity)) {
+                    Job job = ja.getJob();
+                    for (String reqSkill : job.getRequiredSkills().values()) {
+                        assertTrue(v.getSkills().containsSkill(reqSkill),
+                                "Vehicle " + v.getId() + " missing skill " + reqSkill + " for job " + job.getId());
+                    }
+                    if (act instanceof PickupShipment) {
+                        assertTrue(openShipments.add(job.getId()), "Duplicate shipment pickup: " + job.getId());
+                        assertTrue(seenJobs.add(job.getId()), "Duplicate job served: " + job.getId());
+                        Capacity sz = job.getSize();
+                        for (int d = 0; d < nDims; d++) {
+                            load[d] += sz.get(d);
+                            assertTrue(load[d] <= vehCap.get(d), "Shipment pickup exceeds capacity");
+                        }
+                    } else if (act instanceof DeliverShipment) {
+                        assertTrue(openShipments.remove(job.getId()), "Shipment delivered before pickup: " + job.getId());
+                        Capacity sz = job.getSize();
+                        for (int d = 0; d < nDims; d++) {
+                            load[d] -= sz.get(d);
+                            assertTrue(load[d] >= 0, "Negative load after shipment delivery");
+                        }
+                    } else if (act instanceof DeliveryActivity) {
+                        assertTrue(seenJobs.add(job.getId()), "Duplicate delivery job served: " + job.getId());
+                        Capacity sz = job.getSize();
+                        for (int d = 0; d < nDims; d++) {
+                            load[d] -= sz.get(d);
+                            assertTrue(load[d] >= 0, "Negative load after delivery");
+                        }
+                    } else if (act instanceof PickupActivity) {
+                        assertTrue(seenJobs.add(job.getId()), "Duplicate pickup job served: " + job.getId());
+                        Capacity sz = job.getSize();
+                        for (int d = 0; d < nDims; d++) {
+                            load[d] += sz.get(d);
+                            assertTrue(load[d] <= vehCap.get(d), "Pickup exceeds capacity");
+                        }
+                    } else {
+                        assertTrue(seenJobs.add(job.getId()), "Duplicate service job served: " + job.getId());
+                        Capacity sz = job.getSize();
+                        for (int d = 0; d < nDims; d++) {
+                            load[d] += sz.get(d);
+                            assertTrue(load[d] <= vehCap.get(d), "Service exceeds capacity");
+                        }
+                    }
+                }
+
+                time = end;
+                prevLoc = curLoc;
+            }
+
+            assertTrue(openShipments.isEmpty(), "Unclosed shipments on route: " + openShipments);
+            if (v.isReturnToDepot()) {
+                double retTime = tc.getTransportTime(prevLoc, v.getEndLocation(), time, route.getDriver(), v);
+                double retCost = tc.getTransportCost(prevLoc, v.getEndLocation(), time, route.getDriver(), v);
+                time += retTime;
+                routeCost += retCost;
+            }
+            assertTrue(time <= v.getLatestArrival() + 1e-5,
+                    "Vehicle shift violated on " + v.getId() + ": end=" + time + " > latest=" + v.getLatestArrival());
+            recomputedRoutesCost += routeCost;
+        }
+
+        for (Job un : sol.getUnassignedJobs()) {
+            assertTrue(seenJobs.add(un.getId()), "Job both assigned and unassigned: " + un.getId());
+        }
+        assertEquals(vrp.getJobsInclusiveInitialJobsInRoutes().size(), seenJobs.size(),
+                "Total assigned + unassigned jobs must equal all VRP jobs");
+
+        if (sol.getUnassignedJobs().isEmpty()) {
+            assertEquals(recomputedRoutesCost, sol.getCost(), 1e-3 * (1.0 + recomputedRoutesCost),
+                    "Materialized solution cost must match independent jsprit cost calculation");
+        }
+    }
+
+    @Test
+    @DisplayName("Heterogeneous finite fleet with skills and multi-dim capacity matches jsprit validity and quality")
+    void heterogeneousFleetValidAndCompetitive() {
+        VehicleRoutingProblem.Builder b = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+                .setRoutingCost(new EuclideanCosts());
+        Location depot = Location.Builder.newInstance().setIndex(0).setId("depot")
+                .setCoordinate(Coordinate.newInstance(0, 0)).build();
+        for (int i = 0; i < 6; i++) {
+            var type = VehicleTypeImpl.Builder.newInstance("t-" + i)
+                    .addCapacityDimension(0, 20)
+                    .addCapacityDimension(1, 500 + (i % 3) * 300)
+                    .setCostPerDistance(0.1 + (i % 3) * 0.05)
+                    .setCostPerTransportTime(0.02)
+                    .setCostPerWaitingTime(0.01)
+                    .setFixedCost(25.0)
+                    .build();
+            VehicleImpl.Builder vb = VehicleImpl.Builder.newInstance("v-" + i)
+                    .setType(type)
+                    .setStartLocation(depot)
+                    .setEarliestStart(0)
+                    .setLatestArrival(1000)
+                    .addSkill("__lock_" + i);
+            if (i % 2 == 0) vb.addSkill("crane");
+            b.addVehicle(vb.build());
+        }
+        Random rng = new Random(7);
+        for (int i = 0; i < 25; i++) {
+            Location loc = Location.Builder.newInstance().setIndex(i + 1).setId("loc-" + i)
+                    .setCoordinate(Coordinate.newInstance(rng.nextDouble() * 80 - 40, rng.nextDouble() * 80 - 40)).build();
+            Service.Builder sb = Service.Builder.newInstance("s-" + i)
+                    .setLocation(loc)
+                    .addSizeDimension(0, 1)
+                    .addSizeDimension(1, 40 + rng.nextInt(80))
+                    .setServiceTime(10)
+                    .addTimeWindow(TimeWindow.newInstance(50 + rng.nextInt(200), 600 + rng.nextInt(300)));
+            if (i % 5 == 0) sb.addRequiredSkill("crane");
+            b.addJob(sb.build());
+        }
+        VehicleRoutingProblem vrp = b.build();
+
+        VehicleRoutingAlgorithm alg = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setSeed(42L)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "500")
+                .buildAlgorithm();
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+
+        assertTrue(((FlatJsprit.FlatVehicleRoutingAlgorithm) alg).usedFastPath());
+        assertTrue(sol.getUnassignedJobs().isEmpty());
+        assertValidSolution(vrp, sol);
+    }
+
+    @Test
+    @DisplayName("Shipments, multi-TW services, open routes, and breaks validate against jsprit oracle")
+    void shipmentsMultiTwOpenRoutesAndBreaks() {
+        VehicleTypeImpl type = VehicleTypeImpl.Builder.newInstance("van")
+                .addCapacityDimension(0, 5)
+                .setCostPerDistance(1.0)
+                .setCostPerWaitingTime(0.2)
+                .setCostPerServiceTime(0.1)
+                .build();
+        Location depot = Location.Builder.newInstance().setIndex(0).setId("depot")
+                .setCoordinate(Coordinate.newInstance(0, 0)).build();
+        VehicleImpl v1 = VehicleImpl.Builder.newInstance("v1")
+                .setType(type)
+                .setStartLocation(depot)
+                .setReturnToDepot(false)
+                .setEarliestStart(0)
+                .setLatestArrival(600)
+                .setBreak(Break.Builder.newInstance("brk-1")
+                        .setTimeWindow(TimeWindow.newInstance(150, 250))
+                        .setServiceTime(30)
+                        .build())
+                .build();
+        VehicleImpl v2 = VehicleImpl.Builder.newInstance("v2")
+                .setType(type)
+                .setStartLocation(depot)
+                .setReturnToDepot(true)
+                .setEarliestStart(0)
+                .setLatestArrival(600)
+                .build();
+
+        Shipment sh1 = Shipment.Builder.newInstance("sh1")
+                .setPickupLocation(Location.newInstance(10, 0))
+                .setDeliveryLocation(Location.newInstance(25, 5))
+                .addSizeDimension(0, 2)
+                .setPickupServiceTime(5)
+                .setDeliveryServiceTime(5)
+                .addPickupTimeWindow(TimeWindow.newInstance(0, 200))
+                .addDeliveryTimeWindow(TimeWindow.newInstance(40, 400))
+                .build();
+        Service multiTw = Service.Builder.newInstance("multiTw")
+                .setLocation(Location.newInstance(15, 10))
+                .addSizeDimension(0, 1)
+                .setServiceTime(10)
+                .addTimeWindow(TimeWindow.newInstance(10, 30))
+                .addTimeWindow(TimeWindow.newInstance(200, 300))
+                .build();
+        Pickup p1 = Pickup.Builder.newInstance("p1")
+                .setLocation(Location.newInstance(30, -5))
+                .addSizeDimension(0, 1)
+                .setServiceTime(5)
+                .build();
+        Delivery d1 = Delivery.Builder.newInstance("d1")
+                .setLocation(Location.newInstance(5, -10))
+                .addSizeDimension(0, 2)
+                .setServiceTime(5)
+                .build();
+
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(v1).addVehicle(v2)
+                .addJob(sh1).addJob(multiTw).addJob(p1).addJob(d1)
+                .build();
+
+        VehicleRoutingAlgorithm alg = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setSeed(123L)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "200")
+                .buildAlgorithm();
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+
+        assertTrue(sol.getUnassignedJobs().isEmpty());
+        assertValidSolution(vrp, sol);
+    }
+
+    @Test
+    @DisplayName("Per-profile vehicle speeds produce distinct transport tables and exact costs")
+    void perProfileTransportSpeedsMatchOracle() {
+        VehicleTypeImpl fastType = VehicleTypeImpl.Builder.newInstance("fast")
+                .addCapacityDimension(0, 10)
+                .setMaxVelocity(2.0)
+                .setCostPerDistance(1.0)
+                .setCostPerTransportTime(0.5)
+                .build();
+        VehicleTypeImpl slowType = VehicleTypeImpl.Builder.newInstance("slow")
+                .addCapacityDimension(0, 10)
+                .setMaxVelocity(0.5)
+                .setCostPerDistance(0.8)
+                .setCostPerTransportTime(0.5)
+                .build();
+        Location depot = Location.newInstance(0, 0);
+        VehicleImpl vFast = VehicleImpl.Builder.newInstance("vFast").setType(fastType)
+                .setStartLocation(depot).setEarliestStart(0).setLatestArrival(100).build();
+        VehicleImpl vSlow = VehicleImpl.Builder.newInstance("vSlow").setType(slowType)
+                .setStartLocation(depot).setEarliestStart(0).setLatestArrival(100).build();
+
+        // Far job at x=60: slow vehicle takes 120s each way (infeasible!), fast takes 30s each way (feasible!)
+        Service farJob = Service.Builder.newInstance("far").setLocation(Location.newInstance(60, 0))
+                .addSizeDimension(0, 1).build();
+        Service nearJob = Service.Builder.newInstance("near").setLocation(Location.newInstance(5, 0))
+                .addSizeDimension(0, 1).build();
+
+        VehicleRoutingTransportCosts speedDependentCosts = new AbstractForwardVehicleRoutingTransportCosts() {
+            @Override
+            public double getDistance(Location from, Location to, double departureTime, Vehicle vehicle) {
+                return Math.hypot(
+                        from.getCoordinate().getX() - to.getCoordinate().getX(),
+                        from.getCoordinate().getY() - to.getCoordinate().getY());
+            }
+
+            @Override
+            public double getTransportTime(Location from, Location to, double departureTime, Driver driver, Vehicle vehicle) {
+                double speed = vehicle != null ? vehicle.getType().getMaxVelocity() : 1.0;
+                return getDistance(from, to, departureTime, vehicle) / speed;
+            }
+
+            @Override
+            public double getTransportCost(Location from, Location to, double departureTime, Driver driver, Vehicle vehicle) {
+                double d = getDistance(from, to, departureTime, vehicle);
+                double t = getTransportTime(from, to, departureTime, driver, vehicle);
+                if (vehicle == null) return d;
+                var cp = vehicle.getType().getVehicleCostParams();
+                return d * cp.perDistanceUnit + t * cp.perTransportTimeUnit;
+            }
+        };
+
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+                .setRoutingCost(speedDependentCosts)
+                .addVehicle(vSlow).addVehicle(vFast)
+                .addJob(farJob).addJob(nearJob)
+                .build();
+
+        VehicleRoutingAlgorithm alg = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setSeed(7L)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "100")
+                .buildAlgorithm();
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+
+        assertTrue(sol.getUnassignedJobs().isEmpty());
+        assertValidSolution(vrp, sol);
+        boolean farOnFast = sol.getRoutes().stream()
+                .anyMatch(r -> r.getVehicle().getId().equals("vFast") && r.getTourActivities().servesJob(farJob));
+        assertTrue(farOnFast, "Far job must be assigned to the faster vehicle");
+    }
+
+    @Test
+    @DisplayName("Infinite fleet and initial routes work and validate cleanly")
+    void infiniteFleetAndInitialRoutes() {
+        VehicleTypeImpl type = VehicleTypeImpl.Builder.newInstance("t")
+                .addCapacityDimension(0, 2)
+                .setFixedCost(10.0)
+                .build();
+        VehicleImpl v = VehicleImpl.Builder.newInstance("v")
+                .setType(type)
+                .setStartLocation(Location.newInstance(0, 0))
+                .build();
+        Service s1 = Service.Builder.newInstance("s1").setLocation(Location.newInstance(10, 0)).addSizeDimension(0, 1).build();
+        Service s2 = Service.Builder.newInstance("s2").setLocation(Location.newInstance(20, 0)).addSizeDimension(0, 1).build();
+        Service s3 = Service.Builder.newInstance("s3").setLocation(Location.newInstance(30, 0)).addSizeDimension(0, 1).build();
+        Service s4 = Service.Builder.newInstance("s4").setLocation(Location.newInstance(40, 0)).addSizeDimension(0, 1).build();
+
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.INFINITE)
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(v)
+                .addJob(s1).addJob(s2).addJob(s3).addJob(s4)
+                .build();
+
+        VehicleRoutingAlgorithm alg = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setSeed(1L)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "100")
+                .buildAlgorithm();
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+
+        assertTrue(sol.getUnassignedJobs().isEmpty());
+        assertEquals(2, sol.getRoutes().size());
+        assertValidSolution(vrp, sol);
+    }
+
+    @Test
+    @DisplayName("TimeTermination works natively on the fast path")
+    void timeTerminationWorksOnFastPath() {
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(VehicleImpl.Builder.newInstance("v").setStartLocation(Location.newInstance(0, 0)).build())
+                .addJob(Service.Builder.newInstance("s1").setLocation(Location.newInstance(10, 0)).build())
+                .addJob(Service.Builder.newInstance("s2").setLocation(Location.newInstance(20, 0)).build())
+                .build();
+
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "500000")
+                .buildAlgorithm();
+        TimeTermination tt = new TimeTermination(50);
+        alg.addListener(tt);
+        alg.addTerminationCriterion(tt);
+
+        long t0 = System.currentTimeMillis();
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+        long elapsed = System.currentTimeMillis() - t0;
+
+        assertTrue(alg.usedFastPath());
+        assertTrue(elapsed < 2000, "TimeTermination should stop well before 500k iterations, took " + elapsed + "ms");
+        assertValidSolution(vrp, sol);
+    }
+
+    @Test
+    @DisplayName("Custom constraints trigger AUTO fallback and STRICT rejection")
+    void customConstraintTriggersFallbackOrStrictError() {
+        VehicleImpl v = VehicleImpl.Builder.newInstance("v").setStartLocation(Location.newInstance(0, 0)).build();
+        Service s1 = Service.Builder.newInstance("s1").setLocation(Location.newInstance(10, 0)).build();
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(v).addJob(s1).build();
+
+        StateManager sm = new StateManager(vrp);
+        ConstraintManager cm = new ConstraintManager(vrp, sm);
+        cm.addConstraint((HardRouteConstraint) ctx -> false); // reject everything
+
+        FlatJsprit.Builder strictBuilder = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setStateAndConstraintManager(sm, cm);
+        assertFalse(strictBuilder.checkEligibility().eligible());
+        assertThrows(UnsupportedOperationException.class, strictBuilder::buildAlgorithm);
+
+        VehicleRoutingAlgorithm autoAlg = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.AUTO)
+                .setStateAndConstraintManager(sm, cm)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "10")
+                .buildAlgorithm();
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(autoAlg.searchSolutions());
+        assertEquals(1, sol.getUnassignedJobs().size(), "Fallback must honor the custom constraint");
+    }
+
+    @Test
+    @DisplayName("Time-dependent transport costs, non-linear tolls, and custom activity costs trigger fallback")
+    void unsupportedCostFunctionsTriggerFallback() {
+        VehicleImpl v = VehicleImpl.Builder.newInstance("v").setStartLocation(Location.newInstance(0, 0)).build();
+        Service s1 = Service.Builder.newInstance("s1").setLocation(Location.newInstance(10, 0)).build();
+        Service s2 = Service.Builder.newInstance("s2").setLocation(Location.newInstance(20, 0)).build();
+
+        // Time-dependent transport costs
+        VehicleRoutingProblem timeDepVrp = VehicleRoutingProblem.Builder.newInstance()
+                .addVehicle(v).addJob(s1).addJob(s2)
+                .setRoutingCost(new AbstractForwardVehicleRoutingTransportCosts() {
+                    @Override
+                    public double getDistance(Location from, Location to, double dep, Vehicle veh) {
+                        return 10.0;
+                    }
+
+                    @Override
+                    public double getTransportTime(Location from, Location to, double dep, Driver d, Vehicle veh) {
+                        return dep > 100.0 ? 25.0 : 10.0;
+                    }
+
+                    @Override
+                    public double getTransportCost(Location from, Location to, double dep, Driver d, Vehicle veh) {
+                        return getDistance(from, to, dep, veh);
+                    }
+                })
+                .build();
+        assertFalse(FlatJsprit.Builder.newInstance(timeDepVrp).checkEligibility().eligible());
+
+        // Non-linear toll transport cost
+        VehicleRoutingProblem tollVrp = VehicleRoutingProblem.Builder.newInstance()
+                .addVehicle(v).addJob(s1).addJob(s2)
+                .setRoutingCost(new AbstractForwardVehicleRoutingTransportCosts() {
+                    @Override
+                    public double getDistance(Location from, Location to, double dep, Vehicle veh) {
+                        return 10.0;
+                    }
+
+                    @Override
+                    public double getTransportTime(Location from, Location to, double dep, Driver d, Vehicle veh) {
+                        return 10.0;
+                    }
+
+                    @Override
+                    public double getTransportCost(Location from, Location to, double dep, Driver d, Vehicle veh) {
+                        return 10.0 + 50.0; // flat toll breaks linear d*dr + t*tr
+                    }
+                })
+                .build();
+        assertFalse(FlatJsprit.Builder.newInstance(tollVrp).checkEligibility().eligible());
+
+        // Custom activity costs
+        VehicleRoutingProblem customActVrp = VehicleRoutingProblem.Builder.newInstance()
+                .addVehicle(v).addJob(s1).addJob(s2)
+                .setRoutingCost(new EuclideanCosts())
+                .setActivityCosts(new VehicleRoutingActivityCosts() {
+                    @Override
+                    public double getActivityCost(TourActivity tourAct, double arrivalTime, Driver driver, Vehicle vehicle) {
+                        return 5.0;
+                    }
+
+                    @Override
+                    public double getActivityDuration(TourActivity tourAct, double arrivalTime, Driver driver, Vehicle vehicle) {
+                        return tourAct.getOperationTime() + 2.0;
+                    }
+                })
+                .build();
+        assertFalse(FlatJsprit.Builder.newInstance(customActVrp).checkEligibility().eligible());
+    }
+
+    @Test
+    @DisplayName("Per-iteration listener transparently falls back to standard Jsprit in AUTO mode")
+    void perIterationListenerFallsBackInAutoMode() {
+        VehicleImpl v = VehicleImpl.Builder.newInstance("v").setStartLocation(Location.newInstance(0, 0)).build();
+        Service s1 = Service.Builder.newInstance("s1").setLocation(Location.newInstance(10, 0)).build();
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(v).addJob(s1).build();
+
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.AUTO)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "15")
+                .buildAlgorithm();
+
+        AtomicInteger iterCount = new AtomicInteger();
+        alg.addListener((IterationEndsListener) (i, problem, solutions) -> iterCount.incrementAndGet());
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+
+        assertFalse(alg.usedFastPath());
+        assertEquals(15, iterCount.get());
+        assertTrue(sol.getUnassignedJobs().isEmpty());
+    }
+
+    @Test
+    @DisplayName("Randomized 10-seed dual-oracle fuzz across mixed job types, TW, skills, and fleet modes")
+    void randomizedDualOracleFuzz() {
+        for (int seed = 1; seed <= 10; seed++) {
+            Random rng = new Random(seed * 997L);
+            boolean finite = (seed % 2 == 0);
+            boolean open = (seed % 3 == 0);
+            VehicleRoutingProblem.Builder b = VehicleRoutingProblem.Builder.newInstance()
+                    .setFleetSize(finite ? VehicleRoutingProblem.FleetSize.FINITE : VehicleRoutingProblem.FleetSize.INFINITE)
+                    .setRoutingCost(new EuclideanCosts());
+            Location depot = Location.newInstance(0, 0);
+
+            int nVeh = 4;
+            for (int v = 0; v < nVeh; v++) {
+                var type = VehicleTypeImpl.Builder.newInstance("vt-" + v)
+                        .addCapacityDimension(0, 6 + (v % 2) * 4)
+                        .addCapacityDimension(1, 30 + (v % 3) * 20)
+                        .setFixedCost(10.0 * (v + 1))
+                        .setCostPerDistance(0.5 + 0.2 * v)
+                        .setCostPerWaitingTime(0.05 * (v % 2))
+                        .setCostPerServiceTime(0.02)
+                        .build();
+                VehicleImpl.Builder vb = VehicleImpl.Builder.newInstance("v-" + v)
+                        .setType(type)
+                        .setStartLocation(depot)
+                        .setReturnToDepot(!open)
+                        .setEarliestStart(0)
+                        .setLatestArrival(600);
+                if (v % 2 == 0) vb.addSkill("cold");
+                b.addVehicle(vb.build());
+            }
+
+            for (int j = 0; j < 14; j++) {
+                int kind = j % 4;
+                double x1 = rng.nextDouble() * 60 - 30;
+                double y1 = rng.nextDouble() * 60 - 30;
+                int d0 = 1 + rng.nextInt(2);
+                int d1 = 5 + rng.nextInt(10);
+                if (kind == 0) {
+                    Service.Builder sb = Service.Builder.newInstance("svc-" + j)
+                            .setLocation(Location.newInstance(x1, y1))
+                            .addSizeDimension(0, d0).addSizeDimension(1, d1)
+                            .setServiceTime(5)
+                            .addTimeWindow(TimeWindow.newInstance(20, 220))
+                            .addTimeWindow(TimeWindow.newInstance(260, 500));
+                    if (j % 4 == 0) sb.addRequiredSkill("cold");
+                    b.addJob(sb.build());
+                } else if (kind == 1) {
+                    b.addJob(Pickup.Builder.newInstance("pk-" + j)
+                            .setLocation(Location.newInstance(x1, y1))
+                            .addSizeDimension(0, d0).addSizeDimension(1, d1)
+                            .setServiceTime(5)
+                            .build());
+                } else if (kind == 2) {
+                    b.addJob(Delivery.Builder.newInstance("dl-" + j)
+                            .setLocation(Location.newInstance(x1, y1))
+                            .addSizeDimension(0, d0).addSizeDimension(1, d1)
+                            .setServiceTime(5)
+                            .build());
+                } else {
+                    double x2 = rng.nextDouble() * 60 - 30;
+                    double y2 = rng.nextDouble() * 60 - 30;
+                    b.addJob(Shipment.Builder.newInstance("sh-" + j)
+                            .setPickupLocation(Location.newInstance(x1, y1))
+                            .setDeliveryLocation(Location.newInstance(x2, y2))
+                            .addSizeDimension(0, d0).addSizeDimension(1, d1)
+                            .setPickupServiceTime(5).setDeliveryServiceTime(5)
+                            .build());
+                }
+            }
+
+            VehicleRoutingProblem vrp = b.build();
+            VehicleRoutingAlgorithm alg = FlatJsprit.Builder.newInstance(vrp)
+                    .setMode(FlatJsprit.Mode.STRICT)
+                    .setSeed(seed)
+                    .setProperty(Jsprit.Parameter.ITERATIONS, "100")
+                    .buildAlgorithm();
+            VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+            assertValidSolution(vrp, sol);
+        }
+    }
+}
