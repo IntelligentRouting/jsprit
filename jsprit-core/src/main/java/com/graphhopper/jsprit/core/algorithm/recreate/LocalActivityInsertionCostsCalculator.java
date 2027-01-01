@@ -82,7 +82,6 @@ public class LocalActivityInsertionCostsCalculator implements ActivityInsertionC
         double tp_costs_newAct_nextAct = routingCosts.getTransportCost(newLocation, nextLocation, newAct_endTime, iFacts.getNewDriver(), iFacts.getNewVehicle());
         double tp_time_newAct_nextAct = routingCosts.getTransportTime(newLocation, nextLocation, newAct_endTime, iFacts.getNewDriver(), iFacts.getNewVehicle());
         double nextAct_arrTime = newAct_endTime + tp_time_newAct_nextAct;
-        double endTime_nextAct_new = Math.max(nextAct_arrTime, nextAct.getTheoreticalEarliestOperationStartTime()) + activityCosts.getActivityDuration(newAct, nextAct, nextAct_arrTime, iFacts.getNewDriver(), iFacts.getNewVehicle());
         double act_costs_nextAct = activityCosts.getActivityCost(nextAct, nextAct_arrTime, iFacts.getNewDriver(), iFacts.getNewVehicle());
 
         double totalCosts = tp_costs_prevAct_newAct + tp_costs_newAct_nextAct + solutionCompletenessRatio * activityCostsWeight * (act_costs_newAct + act_costs_nextAct);
@@ -94,17 +93,25 @@ public class LocalActivityInsertionCostsCalculator implements ActivityInsertionC
                 tp_costs_prevAct_nextAct = routingCosts.getTransportCost(prevLocation, nextLocation, depTimeAtPrevAct, iFacts.getNewDriver(), iFacts.getNewVehicle());
             oldCosts += tp_costs_prevAct_nextAct;
         } else {
-            double tp_costs_prevAct_nextAct = routingCosts.getTransportCost(prevLocation, nextLocation, prevAct.getEndTime(), iFacts.getRoute().getDriver(), iFacts.getRoute().getVehicle());
-            double arrTime_nextAct = depTimeAtPrevAct + routingCosts.getTransportTime(prevLocation, nextLocation, prevAct.getEndTime(), iFacts.getRoute().getDriver(), iFacts.getRoute().getVehicle());
-            double endTime_nextAct_old = Math.max(arrTime_nextAct, nextAct.getTheoreticalEarliestOperationStartTime()) + activityCosts.getActivityDuration(prevAct, nextAct, arrTime_nextAct, iFacts.getRoute().getDriver(), iFacts.getRoute().getVehicle());
-            double actCost_nextAct = activityCosts.getActivityCost(nextAct, arrTime_nextAct, iFacts.getRoute().getDriver(), iFacts.getRoute().getVehicle());
+            Vehicle routeVehicle = iFacts.getRoute().getVehicle();
+            double tp_costs_prevAct_nextAct = routingCosts.getTransportCost(prevLocation, nextLocation, prevAct.getEndTime(), iFacts.getRoute().getDriver(), routeVehicle);
+            double arrTime_nextAct = depTimeAtPrevAct + routingCosts.getTransportTime(prevLocation, nextLocation, prevAct.getEndTime(), iFacts.getRoute().getDriver(), routeVehicle);
+            double actCost_nextAct = activityCosts.getActivityCost(nextAct, arrTime_nextAct, iFacts.getRoute().getDriver(), routeVehicle);
 
-            double endTimeDelay_nextAct = Math.max(0, endTime_nextAct_new - endTime_nextAct_old);
-            double futureWaiting = stateManager.getActivityDouble(nextAct, iFacts.getRoute().getVehicle(), InternalStates.FUTURE_WAITING);
-            if (Double.isNaN(futureWaiting)) futureWaiting = 0.;
-            double waitingTime_savings_timeUnit = Math.min(futureWaiting, endTimeDelay_nextAct);
-            double waitingTime_savings = waitingTime_savings_timeUnit * iFacts.getRoute().getVehicle().getType().getVehicleCostParams().perWaitingTimeUnit;
-            oldCosts += solutionCompletenessRatio * activityCostsWeight * waitingTime_savings;
+            double perWaitingTimeUnit = routeVehicle.getType().getVehicleCostParams().perWaitingTimeUnit;
+            if (perWaitingTimeUnit != 0. && !isEnd(nextAct)) {
+                double endTime_nextAct_new = Math.max(nextAct_arrTime, nextAct.getTheoreticalEarliestOperationStartTime()) + activityCosts.getActivityDuration(newAct, nextAct, nextAct_arrTime, iFacts.getNewDriver(), iFacts.getNewVehicle());
+                double endTime_nextAct_old = Math.max(arrTime_nextAct, nextAct.getTheoreticalEarliestOperationStartTime()) + activityCosts.getActivityDuration(prevAct, nextAct, arrTime_nextAct, iFacts.getRoute().getDriver(), routeVehicle);
+                double endTimeDelay_nextAct = endTime_nextAct_new - endTime_nextAct_old;
+                if (endTimeDelay_nextAct > 0.) {
+                    double futureWaiting = stateManager.getActivityDouble(nextAct, routeVehicle, InternalStates.FUTURE_WAITING);
+                    if (!Double.isNaN(futureWaiting) && futureWaiting > 0.) {
+                        double waitingTime_savings_timeUnit = Math.min(futureWaiting, endTimeDelay_nextAct);
+                        double waitingTime_savings = waitingTime_savings_timeUnit * perWaitingTimeUnit;
+                        oldCosts += solutionCompletenessRatio * activityCostsWeight * waitingTime_savings;
+                    }
+                }
+            }
             oldCosts += tp_costs_prevAct_nextAct + solutionCompletenessRatio * activityCostsWeight * actCost_nextAct;
         }
         return totalCosts - oldCosts;
