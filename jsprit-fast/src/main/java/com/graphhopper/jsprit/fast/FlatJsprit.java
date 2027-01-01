@@ -46,6 +46,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
 import java.util.Random;
+import java.util.function.Function;
 
 /**
  * Entry point for the compiled flat-array ALNS fast path over standard jsprit problems.
@@ -83,6 +84,7 @@ public final class FlatJsprit {
         private Mode mode = Mode.AUTO;
         private int maxLocations = FlatVrpCompiler.DEFAULT_MAX_LOCATIONS;
         private FlatVrpPolicy policy = FlatVrpPolicy.STANDARD;
+        private Function<FlatVrpModel, FlatVrpPolicy> policyFactory = null;
         private Long explicitSeed = null;
         private Random random = null;
         private String builderIneligibleReason = null;
@@ -108,6 +110,16 @@ public final class FlatJsprit {
 
         public Builder setPolicy(FlatVrpPolicy policy) {
             this.policy = policy == null ? FlatVrpPolicy.STANDARD : policy;
+            this.policyFactory = null;
+            return this;
+        }
+
+        /**
+         * Supplies a factory invoked with the compiled {@link FlatVrpModel} so soft-objective
+         * policies can precompute model-derived scaling constants (e.g. peak transport cost).
+         */
+        public Builder setPolicyFactory(Function<FlatVrpModel, FlatVrpPolicy> policyFactory) {
+            this.policyFactory = policyFactory;
             return this;
         }
 
@@ -220,8 +232,14 @@ public final class FlatJsprit {
                 return fallbackBuilder.buildAlgorithm();
             }
 
+            FlatVrpPolicy resolvedPolicy = policyFactory != null
+                    ? policyFactory.apply(compiled.compiled().getModel())
+                    : policy;
+            if (resolvedPolicy == null) {
+                resolvedPolicy = FlatVrpPolicy.STANDARD;
+            }
             return new FlatVehicleRoutingAlgorithm(
-                    vrp, compiled.compiled(), options, policy, mode, fallbackBuilder);
+                    vrp, compiled.compiled(), options, resolvedPolicy, mode, fallbackBuilder);
         }
 
         private FlatVrpModel.Options buildOptions() {

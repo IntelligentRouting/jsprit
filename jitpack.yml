@@ -1,0 +1,4 @@
+jdk:
+  - openjdk21
+install:
+  - mvn -pl jsprit-core,jsprit-fast -am -DskipTests install
