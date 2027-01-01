@@ -21,41 +21,40 @@ import com.graphhopper.jsprit.core.problem.solution.route.activity.ActivityVisit
 import com.graphhopper.jsprit.core.problem.solution.route.activity.TourActivity;
 
 import java.util.ArrayList;
-import java.util.Collection;
+import java.util.List;
 
 
 public class RouteActivityVisitor implements RouteVisitor {
 
-    private Collection<ActivityVisitor> visitors = new ArrayList<ActivityVisitor>();
+    private final List<ActivityVisitor> visitors = new ArrayList<>();
 
     @Override
     public void visit(VehicleRoute route) {
         if (visitors.isEmpty()) return;
         begin(route);
-        for (TourActivity act : route.getTourActivities().getActivities()) {
-            visit(act);
+        List<TourActivity> activities = route.getTourActivities().getActivities();
+        for (int i = 0, n = activities.size(); i < n; i++) {
+            visit(activities.get(i));
         }
         end(route);
     }
 
     private void end(VehicleRoute route) {
-        for (ActivityVisitor visitor : visitors) {
-            visitor.finish();
+        for (int i = 0, n = visitors.size(); i < n; i++) {
+            visitors.get(i).finish();
         }
-
     }
 
     private void visit(TourActivity act) {
-        for (ActivityVisitor visitor : visitors) {
-            visitor.visit(act);
+        for (int i = 0, n = visitors.size(); i < n; i++) {
+            visitors.get(i).visit(act);
         }
     }
 
     private void begin(VehicleRoute route) {
-        for (ActivityVisitor visitor : visitors) {
-            visitor.begin(route);
+        for (int i = 0, n = visitors.size(); i < n; i++) {
+            visitors.get(i).begin(route);
         }
-
     }
 
     public RouteActivityVisitor addActivityVisitor(ActivityVisitor activityVisitor) {
