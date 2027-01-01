@@ -28,6 +28,17 @@ import java.util.Set;
  */
 public class Skills {
 
+    private static final String[] EMPTY_ARRAY = new String[0];
+
+    private static final Skills EMPTY = new Skills();
+
+    /**
+     * Returns an immutable empty {@link Skills} instance.
+     */
+    public static Skills empty() {
+        return EMPTY;
+    }
+
     public static class Builder {
 
         /**
@@ -64,20 +75,54 @@ public class Skills {
         }
 
         /**
+         * Adds all already-normalized skills from another {@link Skills} instance.
+         *
+         * @param other skills to add
+         * @return builder
+         */
+        public Builder addAllSkills(Skills other) {
+            if (other != null) {
+                for (int i = 0; i < other.skillArray.length; i++) {
+                    skills.add(other.skillArray[i]);
+                }
+            }
+            return this;
+        }
+
+        /**
          * Builds the skill container and returns it.
          *
          * @return skills
          */
         public Skills build() {
-            return new Skills(this);
+            return skills.isEmpty() ? EMPTY : new Skills(this);
         }
 
     }
 
-    private Set<String> skills = new HashSet<>();
+    private final Set<String> skills;
+
+    private final Set<String> unmodifiableSkills;
+
+    private final String[] skillArray;
+
+    private Skills() {
+        this.skills = Collections.emptySet();
+        this.unmodifiableSkills = Collections.emptySet();
+        this.skillArray = EMPTY_ARRAY;
+    }
 
     private Skills(Builder builder) {
-        skills.addAll(builder.skills);
+        this.skills = new HashSet<>(builder.skills);
+        this.unmodifiableSkills = Collections.unmodifiableSet(this.skills);
+        this.skillArray = this.skills.toArray(new String[0]);
+    }
+
+    /**
+     * Returns true if this container holds no skills.
+     */
+    public boolean isEmpty() {
+        return skillArray.length == 0;
     }
 
     /**
@@ -86,17 +131,14 @@ public class Skills {
      * @return set of skills in this containter
      */
     public Set<String> values() {
-        return Collections.unmodifiableSet(skills);
+        return unmodifiableSkills;
     }
 
     public String toString() {
         StringBuilder s = new StringBuilder("[");
-        boolean first = true;
-        for (String skill : values()) {
-            if (first) {
-                s.append(skill);
-                first = false;
-            } else s.append(", ").append(skill);
+        for (int i = 0; i < skillArray.length; i++) {
+            if (i > 0) s.append(", ");
+            s.append(skillArray[i]);
         }
         s.append("]");
         return s.toString();
@@ -109,7 +151,22 @@ public class Skills {
      * @return true if skill is included, false otherwise
      */
     public boolean containsSkill(String skill) {
+        if (skillArray.length == 0) return false;
         return skills.contains(skill.trim().toLowerCase());// trim to be consistent with addSkill()
+    }
+
+    /**
+     * Returns true if this container holds every skill present in {@code required}.
+     */
+    public boolean containsAll(Skills required) {
+        if (required == null || required.skillArray.length == 0) return true;
+        if (this.skillArray.length < required.skillArray.length) return false;
+        for (int i = 0; i < required.skillArray.length; i++) {
+            if (!this.skills.contains(required.skillArray[i])) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override

@@ -23,13 +23,34 @@ import org.junit.jupiter.api.Test;
 import java.util.HashSet;
 import java.util.Set;
 
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * Created by schroeder on 01.07.14.
  */
 @DisplayName("Skills Test")
 class SkillsTest {
+
+    @Test
+    @DisplayName("containsAll, empty, and cached unmodifiable values work correctly")
+    void containsAllAndEmptyWork() {
+        Skills empty = Skills.Builder.newInstance().build();
+        assertSame(Skills.empty(), empty);
+        assertTrue(empty.isEmpty());
+        assertFalse(empty.containsSkill("a"));
+        assertTrue(empty.containsAll(Skills.empty()));
+
+        Skills veh = Skills.Builder.newInstance().addSkill(" Crane ").addSkill("hazmat").build();
+        Skills req1 = Skills.Builder.newInstance().addSkill("CRANE").build();
+        Skills req2 = Skills.Builder.newInstance().addAllSkills(req1).addSkill("cold").build();
+
+        assertTrue(veh.containsAll(empty));
+        assertTrue(veh.containsAll(req1));
+        assertFalse(veh.containsAll(req2));
+        assertFalse(empty.containsAll(req1));
+        assertSame(veh.values(), veh.values());
+        assertThrows(UnsupportedOperationException.class, () -> veh.values().add("x"));
+    }
 
     @Test
     @DisplayName("When Skills Added _ they Should Bein Skill Set")
