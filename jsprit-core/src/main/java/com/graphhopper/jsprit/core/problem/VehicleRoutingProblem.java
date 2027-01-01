@@ -711,6 +711,8 @@ public class VehicleRoutingProblem {
 
     private Map<Job, List<AbstractActivity>> activityMap;
 
+    private final IdentityHashMap<Job, AbstractActivity[]> activityArrayByIdentity;
+
     private final int nuActivities;
 
     private final JobActivityFactory jobActivityFactory = this::copyAndGetActivities;
@@ -725,6 +727,10 @@ public class VehicleRoutingProblem {
         this.transportCosts = builder.transportCosts;
         this.activityCosts = builder.activityCosts;
         this.activityMap = builder.activityMap;
+        this.activityArrayByIdentity = new IdentityHashMap<>(builder.activityMap.size());
+        for (Map.Entry<Job, List<AbstractActivity>> e : builder.activityMap.entrySet()) {
+            this.activityArrayByIdentity.put(e.getKey(), e.getValue().toArray(new AbstractActivity[0]));
+        }
         this.nuActivities = builder.activityIndexCounter;
         this.allLocations = builder.allLocations;
         this.allJobs = new LinkedHashMap<>(jobs);
@@ -873,9 +879,21 @@ public class VehicleRoutingProblem {
      * @return a copy of the activities that are associated to the specified job
      */
     public List<AbstractActivity> copyAndGetActivities(Job job) {
-        List<AbstractActivity> acts = new ArrayList<>();
-        if (activityMap.containsKey(job)) {
-            for (AbstractActivity act : activityMap.get(job)) acts.add((AbstractActivity) act.duplicate());
+        AbstractActivity[] src = activityArrayByIdentity.get(job);
+        if (src != null) {
+            List<AbstractActivity> acts = new ArrayList<>(src.length);
+            for (int i = 0; i < src.length; i++) {
+                acts.add((AbstractActivity) src[i].duplicate());
+            }
+            return acts;
+        }
+        List<AbstractActivity> list = activityMap.get(job);
+        if (list == null) {
+            return new ArrayList<>(0);
+        }
+        List<AbstractActivity> acts = new ArrayList<>(list.size());
+        for (int i = 0, n = list.size(); i < n; i++) {
+            acts.add((AbstractActivity) list.get(i).duplicate());
         }
         return acts;
     }
