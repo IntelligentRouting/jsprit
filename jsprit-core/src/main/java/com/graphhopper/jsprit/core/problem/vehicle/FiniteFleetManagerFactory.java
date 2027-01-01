@@ -75,7 +75,10 @@ public class FiniteFleetManagerFactory implements VehicleFleetManagerFactory {
     public VehicleFleetManager createFleetManager(VehicleRoutingProblem vrp) {
         if (vehicles == null) throw new IllegalStateException("vehicles is null. this must not be.");
         if (vehicles.isEmpty()) throw new IllegalStateException("vehicle-collection is empty. this must not be");
-        return new VehicleFleetManagerImpl(vehicles, vehicleClasses != null ? vehicleClasses : VehicleClasses.fleetDefault(vehicles));
+        VehicleClasses classes = vehicleClasses != null
+            ? vehicleClasses
+            : (vrp != null ? VehicleClasses.fleetDefault(vehicles, vrp) : VehicleClasses.fleetDefault(vehicles));
+        return new VehicleFleetManagerImpl(vehicles, classes);
     }
 
 }
