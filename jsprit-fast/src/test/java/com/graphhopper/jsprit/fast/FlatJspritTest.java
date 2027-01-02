@@ -74,7 +74,7 @@ class FlatJspritTest {
      * against jsprit's own transport costs, capacities, time windows, skills, shipment precedence,
      * fleet uniqueness, and total route cost.
      */
-    private static void assertValidSolution(VehicleRoutingProblem vrp, VehicleRoutingProblemSolution sol) {
+    static void assertValidSolution(VehicleRoutingProblem vrp, VehicleRoutingProblemSolution sol) {
         assertNotNull(sol);
         boolean finite = vrp.getFleetSize() == VehicleRoutingProblem.FleetSize.FINITE;
         Set<String> usedVehicles = new HashSet<>();
