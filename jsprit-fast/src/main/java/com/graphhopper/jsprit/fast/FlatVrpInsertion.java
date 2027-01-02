@@ -134,9 +134,12 @@ public final class FlatVrpInsertion {
 
         public final int[] timingOfEquiv;
         public final TimingGroup[] timing;
+        public final int nDims;
         public final boolean monotoneWindowed;
         public final boolean hasMultiWindows;
         public final boolean hasSkills;
+        public final boolean hasShipments;
+        public final boolean hasFiniteRide;
 
         public Fleet(FlatVrpModel p) {
             int n = p.nVehicles;
@@ -195,9 +198,18 @@ public final class FlatVrpInsertion {
                     mono = false;
                 }
             }
+            this.nDims = p.nDims;
             this.hasMultiWindows = multi;
             this.monotoneWindowed = mono;
             this.hasSkills = p.hasSkills;
+            boolean shipments = false;
+            boolean finiteRide = false;
+            for (int j = 0; j < p.nJobs; j++) {
+                if (p.jobPaired[j]) shipments = true;
+                if (p.jobMaxRide[j] < FlatVrpModel.UNLIMITED) finiteRide = true;
+            }
+            this.hasShipments = shipments;
+            this.hasFiniteRide = finiteRide;
 
             this.timingOfEquiv = new int[gc];
             TimingGroup[] tgs = new TimingGroup[gc];
@@ -257,6 +269,12 @@ public final class FlatVrpInsertion {
     public static final class RouteInfo {
         public boolean locked;
         public final long[] load;
+        public long[] loadAfter; // (r.len + 1) * nDims when fleet.hasShipments
+        public final long[] peakLoad; // nDims when fleet.hasShipments
+        public boolean hasRideLimit;
+        public int minFirstForBackhaul;
+        public int maxFirstForPickupsFirst;
+        public int minSecondForPickupsFirst;
         public final boolean[] allowedGroup;
         public final FlatVrpSchedule.Bounds[] tgBounds;
         public final FlatVrpModel.Score[] tgBase;
@@ -264,6 +282,8 @@ public final class FlatVrpInsertion {
 
         public RouteInfo(FlatVrpModel p, Fleet fleet) {
             this.load = (p.simple || fleet.monotoneWindowed) ? new long[p.nDims] : null;
+            this.peakLoad = (fleet.hasShipments && p.nDims > 0) ? new long[p.nDims] : null;
+            this.loadAfter = (fleet.hasShipments && p.nDims > 0) ? new long[32 * p.nDims] : null;
             this.allowedGroup = fleet.hasSkills ? new boolean[fleet.equivCount] : null;
             int tc = fleet.timing.length;
             this.tgBounds = new FlatVrpSchedule.Bounds[tc];
@@ -360,6 +380,8 @@ public final class FlatVrpInsertion {
         public boolean switchCache = false;
         public RouteInfo[] infos = new RouteInfo[32];
         public int infosAllocated = 0;
+        final long[] midMaxLoad;
+        final long[] maxEligCap;
         final FlatVrpModel.Score scratchScore = new FlatVrpModel.Score();
         final FlatVrpModel.Score applyScore = new FlatVrpModel.Score();
 
@@ -369,6 +391,8 @@ public final class FlatVrpInsertion {
             this.needed = new int[Math.max(1, fleet.equivCount)];
             this.tgMark = new long[Math.max(1, fleet.timing.length)];
             this.tgList = new int[Math.max(1, fleet.timing.length)];
+            this.midMaxLoad = new long[Math.max(1, fleet.nDims)];
+            this.maxEligCap = new long[Math.max(1, fleet.nDims)];
         }
 
         void ensureTrial(int need) {
@@ -447,6 +471,68 @@ public final class FlatVrpInsertion {
                     info.load[d] += p.jobDemand[base + d];
                 }
             }
+        }
+        if (fleet.hasShipments) {
+            int n = r.len;
+            int nDims = p.nDims;
+            if (nDims > 0) {
+                int need = (n + 1) * nDims;
+                if (info.loadAfter.length < need) {
+                    info.loadAfter = new long[Math.max(need, info.loadAfter.length * 2)];
+                }
+                Arrays.fill(info.loadAfter, 0, nDims, 0L);
+                for (int i = 0; i < n; i++) {
+                    int visit = r.stops[i];
+                    if (p.visitKind[visit] == FlatVrpModel.KIND_DELIVERY) {
+                        int demBase = p.visitJob[visit] * nDims;
+                        for (int d = 0; d < nDims; d++) {
+                            info.loadAfter[d] += p.jobDemand[demBase + d];
+                        }
+                    }
+                }
+                System.arraycopy(info.loadAfter, 0, info.peakLoad, 0, nDims);
+                for (int i = 0; i < n; i++) {
+                    int visit = r.stops[i];
+                    int kind = p.visitKind[visit];
+                    boolean unload = kind == FlatVrpModel.KIND_DELIVERY
+                            || kind == FlatVrpModel.KIND_DELIVER_SHIPMENT
+                            || kind == FlatVrpModel.KIND_EN_ROUTE_DELIVERY;
+                    int demBase = p.visitJob[visit] * nDims;
+                    int prevOff = i * nDims;
+                    int nextOff = (i + 1) * nDims;
+                    for (int d = 0; d < nDims; d++) {
+                        long val = unload
+                                ? info.loadAfter[prevOff + d] - p.jobDemand[demBase + d]
+                                : info.loadAfter[prevOff + d] + p.jobDemand[demBase + d];
+                        info.loadAfter[nextOff + d] = val;
+                        if (val > info.peakLoad[d]) info.peakLoad[d] = val;
+                    }
+                }
+            }
+            boolean rideLim = false;
+            int minBackhaul = 0;
+            int maxPickupsFirst = n;
+            int minSecondPickups = 0;
+            for (int i = 0; i < n; i++) {
+                int visit = r.stops[i];
+                int kind = p.visitKind[visit];
+                if (fleet.hasFiniteRide && p.jobMaxRide[p.visitJob[visit]] < FlatVrpModel.UNLIMITED) {
+                    rideLim = true;
+                }
+                if (kind == FlatVrpModel.KIND_DELIVERY) {
+                    minBackhaul = i + 1;
+                }
+                if (kind == FlatVrpModel.KIND_DELIVER_SHIPMENT && maxPickupsFirst == n) {
+                    maxPickupsFirst = i;
+                }
+                if (kind == FlatVrpModel.KIND_PICKUP_SHIPMENT) {
+                    minSecondPickups = i + 1;
+                }
+            }
+            info.hasRideLimit = rideLim;
+            info.minFirstForBackhaul = minBackhaul;
+            info.maxFirstForPickupsFirst = maxPickupsFirst;
+            info.minSecondForPickupsFirst = minSecondPickups;
         }
         if (info.allowedGroup != null) {
             int gc = fleet.equivCount;
@@ -963,6 +1049,353 @@ public final class FlatVrpInsertion {
         }
     }
 
+    /**
+     * General O(L^2) incremental evaluator for paired shipments (pickup + delivery) on arbitrary
+     * static matrices (including asymmetric, non-triangle-inequality road matrices).
+     *
+     * For each pickup insertion slot {@code first}, sweeps delivery slot {@code second >= first}
+     * while propagating exact forward departure times, exact per-dimension peak loads, and
+     * O(1) distance/driving deltas, breaking early on time-window, capacity, or max-ride failure.
+     */
+    private static void evalTgShipment(
+            FlatVrpModel p, Fleet fleet, FlatVrpModel.Route r, int ri, RouteInfo info,
+            FlatVrpModel.Score tgBase, FlatVrpSchedule.Bounds bArr, TimingGroup tg,
+            int job, double base, double jobExtra,
+            ChoiceTable out, int outOffset, InsertionState state, FlatVrpSchedule.Workspace w) {
+        int rep = tg.rep;
+        double tgMaxEnd = tg.maxEnd;
+        boolean zeroTS = tg.zeroTimeService;
+        int pVisit = p.jobFirst[job];
+        int dVisit = pVisit + 1;
+        int pLoc = p.visitLoc[pVisit];
+        int dLoc = p.visitLoc[dVisit];
+        double pDur = p.visitDuration[pVisit];
+        double dDur = p.visitDuration[dVisit];
+        boolean pHasTw = p.visitTwCount[pVisit] > 0;
+        double pTwS = pHasTw ? p.twStart[p.visitTwOffset[pVisit]] : 0.0;
+        double pTwE = pHasTw ? p.twEnd[p.visitTwOffset[pVisit]] : FlatVrpModel.UNLIMITED;
+        boolean dHasTw = p.visitTwCount[dVisit] > 0;
+        double dTwS = dHasTw ? p.twStart[p.visitTwOffset[dVisit]] : 0.0;
+        double dTwE = dHasTw ? p.twEnd[p.visitTwOffset[dVisit]] : FlatVrpModel.UNLIMITED;
+        double jobMaxRide = p.jobMaxRide[job];
+
+        int n = r.len;
+        int[] stops = r.stops;
+        int startLoc = p.vehStart[rep];
+        int endLoc = p.vehEnd[rep];
+        boolean closed = p.vehClosed[rep];
+        int nLocs = p.nLocs;
+        int tbl = p.vehTable[rep];
+        double[] distances = p.distances;
+        double[] times = p.times;
+        int[] visitLocArr = p.visitLoc;
+        double[] visitDurArr = p.visitDuration;
+        int[] visitTwCountArr = p.visitTwCount;
+        int[] visitTwOffArr = p.visitTwOffset;
+        double[] twStartArr = p.twStart;
+        double[] twEndArr = p.twEnd;
+        double[] departures = bArr.departures;
+        double[] latest = bArr.latest;
+
+        int k = state.eligibleCount;
+        int[] elig = state.eligible;
+        int nDims = p.nDims;
+        int demBase = job * nDims;
+        long[] loadAfter = info.loadAfter;
+        long[] midMaxLoad = state.midMaxLoad;
+        long[] maxEligCap = state.maxEligCap;
+        for (int d = 0; d < nDims; d++) {
+            long mx = 0L;
+            for (int idx = 0; idx < k; idx++) {
+                long cap = p.vehCap[fleet.equivRep[elig[idx]] * nDims + d];
+                if (cap > mx) mx = cap;
+            }
+            maxEligCap[d] = mx;
+        }
+
+        double baseDist = tgBase.distance;
+        double baseDriving = tgBase.driving;
+        double baseService = tgBase.service;
+        double pdDist = 0.0, pdTime = 0.0;
+        if (pLoc != dLoc) {
+            int c = tbl + pLoc * nLocs + dLoc;
+            pdTime = times[c];
+            pdDist = distances[c];
+        }
+
+        int firstMin = p.options.backhauls ? info.minFirstForBackhaul : 0;
+        int firstMax = p.options.pickupsFirst ? info.maxFirstForPickupsFirst : n;
+        int secondMinGlobal = p.options.pickupsFirst ? info.minSecondForPickupsFirst : 0;
+
+        for (int first = firstMin; first <= firstMax; first++) {
+            int prevLoc = first == 0 ? startLoc : visitLocArr[stops[first - 1]];
+            int nextLoc0 = first == n ? endLoc : visitLocArr[stops[first]];
+
+            // Capacity at pickup slot (k = first): if already exceeded for all groups, no second >= first fits
+            boolean capOk = true;
+            if (nDims > 0) {
+                int off = first * nDims;
+                for (int d = 0; d < nDims; d++) {
+                    long cur = loadAfter[off + d];
+                    midMaxLoad[d] = cur;
+                    if (cur + p.jobDemand[demBase + d] > maxEligCap[d]) {
+                        capOk = false;
+                        break;
+                    }
+                }
+            }
+            if (!capOk) continue;
+
+            double inDist = 0.0, inTime = 0.0;
+            if (prevLoc != pLoc) {
+                int c = tbl + prevLoc * nLocs + pLoc;
+                inTime = times[c];
+                if (inTime < 0.0) continue;
+                inDist = distances[c];
+            }
+            double pArr = departures[first] + inTime;
+            if (pHasTw && pArr > pTwE) continue;
+            double pStart = (pHasTw && pArr < pTwS) ? pTwS : pArr;
+            double pEnd = pStart + pDur;
+
+            // Case 1: second == first (pickup immediately followed by delivery)
+            if (first >= secondMinGlobal && pdTime >= 0.0) {
+                double dArr = pEnd + pdTime;
+                if (!dHasTw || dArr <= dTwE) {
+                    double dStart = (dHasTw && dArr < dTwS) ? dTwS : dArr;
+                    if (dStart - pEnd <= jobMaxRide) {
+                        double dEnd = dStart + dDur;
+                        boolean hasNext = first < n || closed;
+                        double outDist = 0.0, outTime = 0.0;
+                        boolean outOk = true;
+                        if (hasNext && dLoc != nextLoc0) {
+                            int c = tbl + dLoc * nLocs + nextLoc0;
+                            outTime = times[c];
+                            if (outTime < 0.0) outOk = false;
+                            else outDist = distances[c];
+                        }
+                        if (outOk) {
+                            double endAfter = dEnd + outTime;
+                            double lat = latest[first];
+                            double tolT = 1.0e-12 * (1.0 + endAfter + lat);
+                            if (endAfter <= lat + tolT) {
+                                boolean assembled = false;
+                                int trialLen = 0;
+                                boolean timeOk = true;
+                                if (Math.abs(endAfter - lat) <= tolT) {
+                                    trialLen = assemble(state, stops, n, pVisit, true, first, first);
+                                    assembled = true;
+                                    FlatVrpSchedule.evaluateTiming(p, rep, state.trial, trialLen, w, false, state.scratchScore);
+                                    if (!state.scratchScore.ok || state.scratchScore.end > tgMaxEnd) timeOk = false;
+                                }
+                                if (timeOk) {
+                                    double oldDist = 0.0, oldTime = 0.0;
+                                    if (hasNext && prevLoc != nextLoc0) {
+                                        int c = tbl + prevLoc * nLocs + nextLoc0;
+                                        oldDist = distances[c];
+                                        oldTime = times[c];
+                                    }
+                                    double newDist = baseDist + inDist + pdDist + outDist - oldDist;
+                                    double newDriving = baseDriving + inTime + pdTime + outTime - oldTime;
+                                    double newService = baseService + pDur + dDur;
+                                    priceShipmentCandidate(p, fleet, stops, n, ri, pVisit, first, first,
+                                            newDist, newDriving, newService, baseDist, inDist + pdDist + outDist,
+                                            base, jobExtra, zeroTS, demBase, midMaxLoad, assembled, trialLen,
+                                            out, outOffset, state, w);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Case 2: second sweeps first + 1 .. n
+            if (first == n) continue;
+
+            double pOutDist = 0.0, pOutTime = 0.0;
+            if (pLoc != nextLoc0) {
+                int c = tbl + pLoc * nLocs + nextLoc0;
+                pOutTime = times[c];
+                if (pOutTime < 0.0) continue;
+                pOutDist = distances[c];
+            }
+            double old1Dist = 0.0, old1Time = 0.0;
+            if (prevLoc != nextLoc0) {
+                int c = tbl + prevLoc * nLocs + nextLoc0;
+                old1Dist = distances[c];
+                old1Time = times[c];
+            }
+            double deltaDist = inDist + pOutDist - old1Dist;
+            double deltaDrive = inTime + pOutTime - old1Time;
+
+            // Advance across stops[first]
+            int s0 = stops[first];
+            double curArr = pEnd + pOutTime;
+            if (visitTwCountArr[s0] > 0) {
+                int off = visitTwOffArr[s0];
+                if (curArr > twEndArr[off]) continue;
+                if (curArr < twStartArr[off]) curArr = twStartArr[off];
+            }
+            double curDep = curArr + visitDurArr[s0];
+            if (curDep - pEnd > jobMaxRide) continue;
+            int curLoc = nextLoc0;
+
+            for (int second = first + 1; second <= n; second++) {
+                // Update midMaxLoad with loadAfter[second]
+                if (nDims > 0) {
+                    int off = second * nDims;
+                    boolean fitsAny = true;
+                    for (int d = 0; d < nDims; d++) {
+                        long v = loadAfter[off + d];
+                        if (v > midMaxLoad[d]) midMaxLoad[d] = v;
+                        if (midMaxLoad[d] + p.jobDemand[demBase + d] > maxEligCap[d]) {
+                            fitsAny = false;
+                            break;
+                        }
+                    }
+                    if (!fitsAny) break;
+                }
+
+                boolean isLast = second == n;
+                int nextLoc = isLast ? endLoc : visitLocArr[stops[second]];
+
+                if (second >= secondMinGlobal) {
+                    double dInDist = 0.0, dInTime = 0.0;
+                    boolean dInOk = true;
+                    if (curLoc != dLoc) {
+                        int c = tbl + curLoc * nLocs + dLoc;
+                        dInTime = times[c];
+                        if (dInTime < 0.0) dInOk = false;
+                        else dInDist = distances[c];
+                    }
+                    if (dInOk) {
+                        double dArr = curDep + dInTime;
+                        if (!dHasTw || dArr <= dTwE) {
+                            double dStart = (dHasTw && dArr < dTwS) ? dTwS : dArr;
+                            if (dStart - pEnd <= jobMaxRide) {
+                                double dEnd = dStart + dDur;
+                                boolean hasNext = !isLast || closed;
+                                double dOutDist = 0.0, dOutTime = 0.0;
+                                boolean dOutOk = true;
+                                if (hasNext && dLoc != nextLoc) {
+                                    int c = tbl + dLoc * nLocs + nextLoc;
+                                    dOutTime = times[c];
+                                    if (dOutTime < 0.0) dOutOk = false;
+                                    else dOutDist = distances[c];
+                                }
+                                if (dOutOk) {
+                                    double endAfter = dEnd + dOutTime;
+                                    double lat = latest[second];
+                                    double tolT = 1.0e-12 * (1.0 + endAfter + lat);
+                                    if (endAfter <= lat + tolT) {
+                                        boolean assembled = false;
+                                        int trialLen = 0;
+                                        boolean timeOk = true;
+                                        if (Math.abs(endAfter - lat) <= tolT) {
+                                            trialLen = assemble(state, stops, n, pVisit, true, first, second);
+                                            assembled = true;
+                                            FlatVrpSchedule.evaluateTiming(p, rep, state.trial, trialLen, w, false, state.scratchScore);
+                                            if (!state.scratchScore.ok || state.scratchScore.end > tgMaxEnd) timeOk = false;
+                                        }
+                                        if (timeOk) {
+                                            double old2Dist = 0.0, old2Time = 0.0;
+                                            if (hasNext && curLoc != nextLoc) {
+                                                int c = tbl + curLoc * nLocs + nextLoc;
+                                                old2Dist = distances[c];
+                                                old2Time = times[c];
+                                            }
+                                            double newDist = baseDist + deltaDist + dInDist + dOutDist - old2Dist;
+                                            double newDriving = baseDriving + deltaDrive + dInTime + dOutTime - old2Time;
+                                            double newService = baseService + pDur + dDur;
+                                            priceShipmentCandidate(p, fleet, stops, n, ri, pVisit, first, second,
+                                                    newDist, newDriving, newService, baseDist,
+                                                    inDist + pOutDist + dInDist + dOutDist,
+                                                    base, jobExtra, zeroTS, demBase, midMaxLoad, assembled, trialLen,
+                                                    out, outOffset, state, w);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (isLast) break;
+
+                // Advance across existing route edge curLoc -> stops[second]
+                double stepTime = 0.0;
+                if (curLoc != nextLoc) {
+                    stepTime = times[tbl + curLoc * nLocs + nextLoc];
+                    if (stepTime < 0.0) break;
+                }
+                int sv = stops[second];
+                double nextArr = curDep + stepTime;
+                if (visitTwCountArr[sv] > 0) {
+                    int off = visitTwOffArr[sv];
+                    if (nextArr > twEndArr[off]) break;
+                    if (nextArr < twStartArr[off]) nextArr = twStartArr[off];
+                }
+                curDep = nextArr + visitDurArr[sv];
+                if (curDep - pEnd > jobMaxRide) break;
+                curLoc = nextLoc;
+            }
+        }
+    }
+
+    private static void priceShipmentCandidate(
+            FlatVrpModel p, Fleet fleet, int[] stops, int n, int ri, int pVisit,
+            int first, int second, double newDist, double newDriving, double newService,
+            double baseDist, double addedDist, double base, double jobExtra, boolean zeroTS,
+            int demBase, long[] midMaxLoad, boolean assembled, int trialLen,
+            ChoiceTable out, int outOffset, InsertionState state, FlatVrpSchedule.Workspace w) {
+        double tolD = 1.0e-12 * (1.0 + Math.abs(newDist) + baseDist + addedDist);
+        double distHi = newDist + tolD;
+        double distLo = newDist - tolD;
+        double jitter = noise(p, state);
+        int k = state.eligibleCount;
+        int[] elig = state.eligible;
+        int nDims = p.nDims;
+
+        for (int idx = 0; idx < k; idx++) {
+            int g = elig[idx];
+            int gRep = fleet.equivRep[g];
+            if (nDims > 0) {
+                int capBase = gRep * nDims;
+                boolean fitsCap = true;
+                for (int d = 0; d < nDims; d++) {
+                    if (midMaxLoad[d] + p.jobDemand[demBase + d] > p.vehCap[capBase + d]) {
+                        fitsCap = false;
+                        break;
+                    }
+                }
+                if (!fitsCap) continue;
+            }
+            double maxDist = fleet.pMaxDist[g];
+            double rc;
+            if (distHi < maxDist) {
+                double vc = zeroTS
+                        ? (newDist * fleet.pDistRate[g])
+                        : (newDist * fleet.pDistRate[g] + newDriving * fleet.pTimeRate[g] + newService * fleet.pServiceRate[g]);
+                rc = fleet.pFixed[g] + vc + jobExtra;
+            } else if (distLo > maxDist) {
+                continue;
+            } else {
+                if (!assembled) {
+                    trialLen = assemble(state, stops, n, pVisit, true, first, second);
+                    assembled = true;
+                }
+                FlatVrpSchedule.evaluate(p, gRep, state.trial, trialLen, w, false, state.scratchScore);
+                if (!state.scratchScore.ok) continue;
+                rc = FlatVrpSchedule.routeCost(p, gRep, state.scratchScore);
+            }
+            double delta = rc - base + jitter;
+            int slot = outOffset + g;
+            if (delta < out.delta[slot]) {
+                out.set(slot, ri, gRep, first, second, delta);
+            }
+        }
+    }
+
     private static void evalTgGeneral(
             FlatVrpModel p, Fleet fleet, FlatVrpModel.Route r, int ri,
             FlatVrpSchedule.Bounds bArr, int rep, int job, double base,
@@ -1041,6 +1474,16 @@ public final class FlatVrpInsertion {
                     }
                 }
                 if (!fitsCap) continue;
+            } else if (info.peakLoad != null) {
+                int capBase = gRep * nDims;
+                boolean fitsCap = true;
+                for (int d = 0; d < nDims; d++) {
+                    if (info.peakLoad[d] > p.vehCap[capBase + d]) {
+                        fitsCap = false;
+                        break;
+                    }
+                }
+                if (!fitsCap) continue;
             }
             state.eligible[eligCount++] = g;
         }
@@ -1065,6 +1508,19 @@ public final class FlatVrpInsertion {
         FlatVrpSchedule.Bounds bArr = info.tgBounds[tgIdx];
         if (fleet.monotoneWindowed && tg.sameEnd && tg.zeroWaiting && tgBase.ok && bArr.len > 0) {
             evalTgMonotone(p, fleet, r, ri, tgBase, bArr, tg, job, base, jobExtra, out, outOffset, state, w);
+            return;
+        }
+        if (p.jobPaired[job]
+                && !fleet.hasMultiWindows
+                && !info.hasRideLimit
+                && tg.sameEnd
+                && tg.zeroWaiting
+                && tgBase.ok
+                && bArr.len > 0
+                && p.visitLoc[p.jobFirst[job]] >= 0
+                && p.visitLoc[p.jobFirst[job] + 1] >= 0) {
+            evalTgShipment(p, fleet, r, ri, info, tgBase, bArr, tg, job, base, jobExtra,
+                    out, outOffset, state, w);
             return;
         }
         evalTgGeneral(p, fleet, r, ri, bArr, tg.rep, job, base, out, outOffset, state, w);

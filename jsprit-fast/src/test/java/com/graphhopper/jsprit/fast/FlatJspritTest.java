@@ -663,4 +663,121 @@ class FlatJspritTest {
             assertValidSolution(vrp, sol);
         }
     }
+
+    @Test
+    @DisplayName("Incremental O(L^2) shipment evaluator handles asymmetric non-triangle-inequality matrices and mixed routes")
+    void matrixShipmentsAsymmetricAndMixedRoutes() {
+        for (long seed = 100; seed < 110; seed++) {
+            Random rng = new Random(seed);
+            boolean open = (seed % 2 == 0);
+            int nLocs = 1 + 2 * 12 + 4; // depot + 12 shipments + 4 mixed services/deliveries
+            Location[] locs = new Location[nLocs];
+            for (int i = 0; i < nLocs; i++) {
+                locs[i] = Location.Builder.newInstance()
+                        .setIndex(i)
+                        .setId("loc-" + i)
+                        .setCoordinate(Coordinate.newInstance(rng.nextDouble() * 50, rng.nextDouble() * 50))
+                        .build();
+            }
+            // Asymmetric non-triangle-inequality matrix (including deliberate shortcuts)
+            double[][] dist = new double[nLocs][nLocs];
+            double[][] time = new double[nLocs][nLocs];
+            for (int i = 0; i < nLocs; i++) {
+                for (int j = 0; j < nLocs; j++) {
+                    if (i == j) continue;
+                    double base = Math.hypot(
+                            locs[i].getCoordinate().getX() - locs[j].getCoordinate().getX(),
+                            locs[i].getCoordinate().getY() - locs[j].getCoordinate().getY());
+                    // Asymmetric factor 0.3..1.9 breaks triangle inequality intentionally
+                    double d = Math.max(0.5, base * (0.3 + rng.nextDouble() * 1.6));
+                    dist[i][j] = d;
+                    time[i][j] = d * (0.5 + rng.nextDouble() * 0.8);
+                }
+            }
+            VehicleRoutingTransportCosts matrix = new AbstractForwardVehicleRoutingTransportCosts() {
+                @Override
+                public double getTransportTime(Location from, Location to, double departureTime, Driver driver, Vehicle vehicle) {
+                    return time[from.getIndex()][to.getIndex()];
+                }
+
+                @Override
+                public double getTransportCost(Location from, Location to, double departureTime, Driver driver, Vehicle vehicle) {
+                    double d = dist[from.getIndex()][to.getIndex()];
+                    if (vehicle == null) return d;
+                    VehicleTypeImpl.VehicleCostParams cp = vehicle.getType().getVehicleCostParams();
+                    return d * cp.perDistanceUnit + time[from.getIndex()][to.getIndex()] * cp.perTransportTimeUnit;
+                }
+
+                @Override
+                public double getDistance(Location from, Location to, double departureTime, Vehicle vehicle) {
+                    return dist[from.getIndex()][to.getIndex()];
+                }
+            };
+
+            VehicleRoutingProblem.Builder b = VehicleRoutingProblem.Builder.newInstance()
+                    .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+                    .setRoutingCost(matrix);
+
+            VehicleTypeImpl small = VehicleTypeImpl.Builder.newInstance("small")
+                    .addCapacityDimension(0, 14).addCapacityDimension(1, 20)
+                    .setFixedCost(10).setCostPerDistance(1.0).setCostPerTransportTime(0.2).build();
+            VehicleTypeImpl large = VehicleTypeImpl.Builder.newInstance("large")
+                    .addCapacityDimension(0, 24).addCapacityDimension(1, 35)
+                    .setFixedCost(25).setCostPerDistance(1.3).setCostPerTransportTime(0.15).build();
+
+            for (int v = 0; v < 4; v++) {
+                b.addVehicle(VehicleImpl.Builder.newInstance("v-" + v)
+                        .setType(v < 2 ? small : large)
+                        .setStartLocation(locs[0])
+                        .setReturnToDepot(!open)
+                        .setEarliestStart(0)
+                        .setLatestArrival(600)
+                        .build());
+            }
+
+            int cursor = 1;
+            for (int s = 0; s < 12; s++) {
+                Location pLoc = locs[cursor++];
+                Location dLoc = locs[cursor++];
+                double pStart = rng.nextInt(150);
+                b.addJob(Shipment.Builder.newInstance("sh-" + s)
+                        .setPickupLocation(pLoc)
+                        .setDeliveryLocation(dLoc)
+                        .addSizeDimension(0, 2 + rng.nextInt(6))
+                        .addSizeDimension(1, 3 + rng.nextInt(8))
+                        .setPickupServiceTime(4)
+                        .setDeliveryServiceTime(4)
+                        .addPickupTimeWindow(TimeWindow.newInstance(pStart, pStart + 250))
+                        .addDeliveryTimeWindow(TimeWindow.newInstance(pStart + 10, 580))
+                        .build());
+            }
+            for (int m = 0; m < 4; m++) {
+                Location loc = locs[cursor++];
+                if (m % 2 == 0) {
+                    b.addJob(Delivery.Builder.newInstance("del-" + m)
+                            .setLocation(loc)
+                            .addSizeDimension(0, 2).addSizeDimension(1, 3)
+                            .setServiceTime(3)
+                            .addTimeWindow(TimeWindow.newInstance(0, 550))
+                            .build());
+                } else {
+                    b.addJob(Service.Builder.newInstance("svc-" + m)
+                            .setLocation(loc)
+                            .addSizeDimension(0, 2).addSizeDimension(1, 3)
+                            .setServiceTime(3)
+                            .addTimeWindow(TimeWindow.newInstance(10, 550))
+                            .build());
+                }
+            }
+
+            VehicleRoutingProblem vrp = b.build();
+            VehicleRoutingAlgorithm alg = FlatJsprit.Builder.newInstance(vrp)
+                    .setMode(FlatJsprit.Mode.STRICT)
+                    .setSeed(seed)
+                    .setProperty(Jsprit.Parameter.ITERATIONS, "250")
+                    .buildAlgorithm();
+            VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+            assertValidSolution(vrp, sol);
+        }
+    }
 }
