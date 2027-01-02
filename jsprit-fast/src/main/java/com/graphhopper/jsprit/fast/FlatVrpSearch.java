@@ -23,6 +23,8 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -39,7 +41,7 @@ public final class FlatVrpSearch {
 
     public static FlatVrpModel.Solution solve(FlatVrpModel p, FlatVrpPolicy policy) {
         FlatVrpPolicy effective = policy == null ? FlatVrpPolicy.STANDARD : policy;
-        return solveSingle(p, effective, p.options.seed, p.options.iterations, true);
+        return solveSingle(p, effective, p.options.seed, p.options.iterations, true, null);
     }
 
     /**
@@ -51,13 +53,15 @@ public final class FlatVrpSearch {
         int threads = Math.max(1, p.options.threads);
         if (threads <= 1 || p.nJobs == 0 || p.options.iterations <= 1) {
             FlatVrpPolicy pol = supplier.get();
-            return solveSingle(p, pol == null ? FlatVrpPolicy.STANDARD : pol, p.options.seed, p.options.iterations, true);
+            return solveSingle(p, pol == null ? FlatVrpPolicy.STANDARD : pol, p.options.seed, p.options.iterations, true, null);
         }
 
         int workers = Math.min(threads, Math.max(1, p.options.iterations));
-        int perWorker = Math.max(1, (p.options.iterations + workers - 1) / workers);
+        int baseIters = p.options.iterations / workers;
+        int remIters = p.options.iterations % workers;
 
         FlatVrpModel.Solution[] results = new FlatVrpModel.Solution[workers];
+        AtomicBoolean cancelled = new AtomicBoolean(false);
         ExecutorService pool = Executors.newFixedThreadPool(workers - 1, r -> {
             Thread t = new Thread(r, "jsprit-fast-worker");
             t.setDaemon(true);
@@ -68,29 +72,50 @@ public final class FlatVrpSearch {
             Future<FlatVrpModel.Solution>[] futures = new Future[workers - 1];
             for (int w = 1; w < workers; w++) {
                 final int workerIdx = w;
+                final int workerIters = baseIters + (workerIdx < remIters ? 1 : 0);
                 final long workerSeed = p.options.seed + workerIdx * SEED_STRIDE;
                 Callable<FlatVrpModel.Solution> task = () -> {
+                    if (cancelled.get() || Thread.currentThread().isInterrupted()) {
+                        return null;
+                    }
                     FlatVrpPolicy pol = supplier.get();
-                    return solveSingle(p, pol == null ? FlatVrpPolicy.STANDARD : pol, workerSeed, perWorker, false);
+                    return solveSingle(p, pol == null ? FlatVrpPolicy.STANDARD : pol, workerSeed, workerIters, false, cancelled);
                 };
                 futures[w - 1] = pool.submit(task);
             }
             // Worker 0 runs on the calling thread and emits monotonic progress callbacks
+            int worker0Iters = baseIters + (remIters > 0 ? 1 : 0);
             FlatVrpPolicy pol0 = supplier.get();
-            results[0] = solveSingle(p, pol0 == null ? FlatVrpPolicy.STANDARD : pol0, p.options.seed, perWorker, true);
+            results[0] = solveSingle(p, pol0 == null ? FlatVrpPolicy.STANDARD : pol0, p.options.seed, worker0Iters, true, cancelled);
 
             for (int w = 1; w < workers; w++) {
                 results[w] = futures[w - 1].get();
             }
         } catch (InterruptedException e) {
+            cancelled.set(true);
             Thread.currentThread().interrupt();
             throw new RuntimeException("Interrupted during parallel jsprit-fast search", e);
         } catch (ExecutionException e) {
+            cancelled.set(true);
             Throwable cause = e.getCause();
             if (cause instanceof RuntimeException re) throw re;
             throw new RuntimeException("Parallel jsprit-fast search failed", cause);
+        } catch (Throwable t) {
+            cancelled.set(true);
+            throw t;
         } finally {
+            cancelled.set(true);
             pool.shutdownNow();
+            boolean wasInterrupted = Thread.interrupted();
+            try {
+                pool.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ie) {
+                wasInterrupted = true;
+            } finally {
+                if (wasInterrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
 
         FlatVrpModel.Solution best = results[0];
@@ -107,7 +132,7 @@ public final class FlatVrpSearch {
     }
 
     private static FlatVrpModel.Solution solveSingle(
-            FlatVrpModel p, FlatVrpPolicy policy, long seed, int iterations, boolean reportProgress) {
+            FlatVrpModel p, FlatVrpPolicy policy, long seed, int iterations, boolean reportProgress, AtomicBoolean cancelled) {
         if (policy == null) policy = FlatVrpPolicy.STANDARD;
         FlatVrpRuin.Rng rng = new FlatVrpRuin.Rng(seed);
         FlatVrpSchedule.Workspace w = new FlatVrpSchedule.Workspace(p);
@@ -128,6 +153,9 @@ public final class FlatVrpSearch {
         int completed = 0;
 
         for (int i = 0; i < rounds; i++) {
+            if (cancelled != null && (cancelled.get() || Thread.currentThread().isInterrupted())) {
+                break;
+            }
             int op = rng.nextInt(7);
             int strategy = switch (op) {
                 case 0 -> FlatVrpRuin.RUIN_RADIAL_DYNAMIC;

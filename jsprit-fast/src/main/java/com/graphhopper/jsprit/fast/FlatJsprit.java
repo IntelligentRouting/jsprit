@@ -25,9 +25,16 @@ import com.graphhopper.jsprit.core.algorithm.box.Jsprit;
 import com.graphhopper.jsprit.core.algorithm.listener.AlgorithmEndsListener;
 import com.graphhopper.jsprit.core.algorithm.listener.AlgorithmEventListener;
 import com.graphhopper.jsprit.core.algorithm.listener.AlgorithmStartsListener;
+import com.graphhopper.jsprit.core.algorithm.listener.IterationEndsListener;
+import com.graphhopper.jsprit.core.algorithm.listener.IterationStartsListener;
+import com.graphhopper.jsprit.core.algorithm.listener.SearchStrategyListener;
+import com.graphhopper.jsprit.core.algorithm.listener.SearchStrategyModuleListener;
+import com.graphhopper.jsprit.core.algorithm.listener.StrategySelectedListener;
 import com.graphhopper.jsprit.core.algorithm.listener.VehicleRoutingAlgorithmListener;
 import com.graphhopper.jsprit.core.algorithm.recreate.ActivityInsertionCostsCalculator;
+import com.graphhopper.jsprit.core.algorithm.recreate.listener.InsertionListener;
 import com.graphhopper.jsprit.core.algorithm.ruin.JobFilter;
+import com.graphhopper.jsprit.core.algorithm.ruin.listener.RuinListener;
 import com.graphhopper.jsprit.core.algorithm.state.StateManager;
 import com.graphhopper.jsprit.core.algorithm.termination.PrematureAlgorithmTermination;
 import com.graphhopper.jsprit.core.algorithm.termination.TimeTermination;
@@ -86,6 +93,7 @@ public final class FlatJsprit {
 
         private Mode mode = Mode.AUTO;
         private int maxLocations = FlatVrpCompiler.DEFAULT_MAX_LOCATIONS;
+        private boolean trustStaticTransportCosts = false;
         private FlatVrpPolicy policy = FlatVrpPolicy.STANDARD;
         private Function<FlatVrpModel, FlatVrpPolicy> policyFactory = null;
         private Long explicitSeed = null;
@@ -108,6 +116,18 @@ public final class FlatJsprit {
 
         public Builder setMaxLocations(int maxLocations) {
             this.maxLocations = maxLocations;
+            return this;
+        }
+
+        /**
+         * Opts in to running the compiled flat engine with a custom {@link com.graphhopper.jsprit.core.problem.cost.VehicleRoutingTransportCosts}
+         * that does not implement {@link StaticTransportCosts}. Callers using this option assert
+         * that distances and travel times are time-independent; unkeyed vehicles are still never
+         * merged into a shared table unless {@link com.graphhopper.jsprit.core.problem.vehicle.VehicleDependent}
+         * is implemented.
+         */
+        public Builder trustStaticTransportCosts(boolean trust) {
+            this.trustStaticTransportCosts = trust;
             return this;
         }
 
@@ -146,37 +166,49 @@ public final class FlatJsprit {
         }
 
         public Builder setProperty(String key, String value) {
-            properties.setProperty(key, value);
+            if (key != null) {
+                if (value == null) {
+                    properties.remove(key);
+                } else {
+                    properties.setProperty(key, value);
+                }
+            }
             fallbackBuilder.setProperty(key, value);
-            checkSupportedProperty(key, value);
             return this;
         }
 
-        private void checkSupportedProperty(String key, String value) {
-            if (key == null) return;
-            if (key.equals(Jsprit.Parameter.ITERATIONS.toString())
-                    || key.equals(Jsprit.Parameter.VEHICLE_SWITCH.toString())
-                    || key.equals(Jsprit.Parameter.REGRET_K.toString())
-                    || key.equals(Jsprit.Parameter.THRESHOLD_INI.toString())
-                    || key.equals(Jsprit.Parameter.THRESHOLD_ALPHA.toString())
-                    || key.equals(Jsprit.Parameter.INSERTION_NOISE_PROB.toString())
-                    || key.equals(Jsprit.Parameter.INSERTION_NOISE_LEVEL.toString())) {
-                return;
-            }
-            if (key.equals(Jsprit.Parameter.FAST_REGRET.toString())) {
-                if (value != null && !Boolean.parseBoolean(value)) {
-                    markIneligible("FAST_REGRET=false requested");
+        private String validateProperties() {
+            for (String key : properties.stringPropertyNames()) {
+                String value = properties.getProperty(key);
+                if (key.equals(Jsprit.Parameter.ITERATIONS.toString())
+                        || key.equals(Jsprit.Parameter.VEHICLE_SWITCH.toString())
+                        || key.equals(Jsprit.Parameter.REGRET_K.toString())
+                        || key.equals(Jsprit.Parameter.THRESHOLD_INI.toString())
+                        || key.equals(Jsprit.Parameter.THRESHOLD_ALPHA.toString())
+                        || key.equals(Jsprit.Parameter.INSERTION_NOISE_PROB.toString())
+                        || key.equals(Jsprit.Parameter.INSERTION_NOISE_LEVEL.toString())) {
+                    continue;
                 }
-                return;
-            }
-            if (key.equals(Jsprit.Parameter.THREADS.toString())) {
-                int threads = value == null ? 1 : Integer.parseInt(value);
-                if (threads < 1) {
-                    markIneligible("invalid THREADS value: " + value);
+                if (key.equals(Jsprit.Parameter.FAST_REGRET.toString())) {
+                    if (value != null && !Boolean.parseBoolean(value)) {
+                        return "FAST_REGRET=false requested";
+                    }
+                    continue;
                 }
-                return;
+                if (key.equals(Jsprit.Parameter.THREADS.toString())) {
+                    try {
+                        int threads = value == null ? 1 : Integer.parseInt(value);
+                        if (threads < 1) {
+                            return "invalid THREADS value: " + value;
+                        }
+                    } catch (NumberFormatException e) {
+                        return "invalid THREADS value: " + value;
+                    }
+                    continue;
+                }
+                return "unsupported property: " + key + "=" + value;
             }
-            markIneligible("unsupported property: " + key + "=" + value);
+            return null;
         }
 
         public Builder setStateAndConstraintManager(StateManager stateManager, ConstraintManager constraintManager) {
@@ -237,7 +269,11 @@ public final class FlatJsprit {
             if (builderIneligibleReason != null) {
                 return FlatVrpCompiler.EligibilityResult.ineligible(builderIneligibleReason);
             }
-            return FlatVrpCompiler.checkEligibility(vrp, maxLocations);
+            String propReason = validateProperties();
+            if (propReason != null) {
+                return FlatVrpCompiler.EligibilityResult.ineligible(propReason);
+            }
+            return FlatVrpCompiler.checkEligibility(vrp, maxLocations, trustStaticTransportCosts);
         }
 
         public VehicleRoutingAlgorithm buildAlgorithm() {
@@ -245,16 +281,18 @@ public final class FlatJsprit {
                 logger.info("FlatJsprit using jsprit-core (mode=FALLBACK)");
                 return fallbackBuilder.buildAlgorithm();
             }
-            if (builderIneligibleReason != null) {
+            String ineligibleReason = builderIneligibleReason != null ? builderIneligibleReason : validateProperties();
+            if (ineligibleReason != null) {
                 if (mode == Mode.STRICT) {
-                    throw new UnsupportedOperationException("Flat engine ineligible: " + builderIneligibleReason);
+                    throw new UnsupportedOperationException("Flat engine ineligible: " + ineligibleReason);
                 }
-                logger.warn("FlatJsprit falling back to jsprit-core: {}", builderIneligibleReason);
+                logger.warn("FlatJsprit falling back to jsprit-core: {}", ineligibleReason);
                 return fallbackBuilder.buildAlgorithm();
             }
 
             FlatVrpModel.Options options = buildOptions();
-            FlatVrpCompiler.CompileResult compiled = FlatVrpCompiler.compile(vrp, options, maxLocations);
+            FlatVrpCompiler.CompileResult compiled =
+                    FlatVrpCompiler.compile(vrp, options, maxLocations, trustStaticTransportCosts);
             if (!compiled.eligibility().eligible()) {
                 if (mode == Mode.STRICT) {
                     throw new UnsupportedOperationException(
@@ -395,13 +433,28 @@ public final class FlatJsprit {
         @Override
         public void addListener(VehicleRoutingAlgorithmListener l) {
             attachedListeners.add(l);
-            if (l instanceof UnassignedJobReasonTracker tracker) {
+            if (l == null) return;
+            if (l instanceof UnassignedJobReasonTracker tracker && l.getClass() == UnassignedJobReasonTracker.class) {
                 reasonTrackers.add(tracker);
+                return;
+            }
+            if (hasUnsupportedListenerInterface(l)) {
+                markRuntimeFallback("per-iteration listener attached: " + l.getClass().getName());
                 return;
             }
             if (!(l instanceof AlgorithmStartsListener || l instanceof AlgorithmEndsListener)) {
                 markRuntimeFallback("per-iteration listener attached: " + l.getClass().getName());
             }
+        }
+
+        private static boolean hasUnsupportedListenerInterface(VehicleRoutingAlgorithmListener l) {
+            return l instanceof IterationStartsListener
+                    || l instanceof IterationEndsListener
+                    || l instanceof SearchStrategyListener
+                    || l instanceof SearchStrategyModuleListener
+                    || l instanceof StrategySelectedListener
+                    || l instanceof InsertionListener
+                    || l instanceof RuinListener;
         }
 
         @Override

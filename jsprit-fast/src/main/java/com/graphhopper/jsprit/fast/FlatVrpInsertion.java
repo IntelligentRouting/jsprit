@@ -1706,7 +1706,8 @@ public final class FlatVrpInsertion {
                     }
                 }
                 if (!fitsCap) continue;
-            } else if (info.peakLoad != null) {
+            } else if (info.peakLoad != null
+                    && p.visitKind[p.jobFirst[job]] != FlatVrpModel.KIND_EN_ROUTE_DELIVERY) {
                 int capBase = gRep * nDims;
                 boolean fitsCap = true;
                 for (int d = 0; d < nDims; d++) {
