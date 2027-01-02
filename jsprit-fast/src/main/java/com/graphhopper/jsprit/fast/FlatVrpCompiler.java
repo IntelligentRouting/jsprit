@@ -39,6 +39,8 @@ import com.graphhopper.jsprit.core.problem.vehicle.VehicleDependent;
 import com.graphhopper.jsprit.core.problem.vehicle.VehicleTypeImpl;
 import com.graphhopper.jsprit.core.util.CrowFlyCosts;
 import com.graphhopper.jsprit.core.util.EuclideanCosts;
+import com.graphhopper.jsprit.core.util.FastVehicleRoutingTransportCostsMatrix;
+import com.graphhopper.jsprit.core.util.VehicleRoutingTransportCostsMatrix;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -105,20 +107,45 @@ public final class FlatVrpCompiler {
      * Checks whether {@code vrp} is eligible for the flat engine without running a search.
      */
     public static EligibilityResult checkEligibility(VehicleRoutingProblem vrp, int maxLocations) {
-        return compileInternal(vrp, new FlatVrpModel.Options(), maxLocations, true).eligibility();
+        return checkEligibility(vrp, maxLocations, false);
+    }
+
+    /**
+     * Checks whether {@code vrp} is eligible for the flat engine without running a search.
+     *
+     * @param trustStaticTransportCosts if {@code true}, allows unrecognized custom
+     *     {@link VehicleRoutingTransportCosts} (subject to probe and linearity verification, and
+     *     keyed per vehicle unless {@link VehicleDependent}) without requiring {@link StaticTransportCosts}
+     */
+    public static EligibilityResult checkEligibility(
+            VehicleRoutingProblem vrp, int maxLocations, boolean trustStaticTransportCosts) {
+        return compileInternal(vrp, new FlatVrpModel.Options(), maxLocations, trustStaticTransportCosts, true)
+                .eligibility();
     }
 
     /**
      * Checks eligibility and compiles {@code vrp} into a {@link CompiledProblem} in a single pass.
      */
     public static CompileResult compile(VehicleRoutingProblem vrp, FlatVrpModel.Options options, int maxLocations) {
-        return compileInternal(vrp, options, maxLocations, false);
+        return compile(vrp, options, maxLocations, false);
+    }
+
+    /**
+     * Checks eligibility and compiles {@code vrp} into a {@link CompiledProblem} in a single pass.
+     */
+    public static CompileResult compile(
+            VehicleRoutingProblem vrp,
+            FlatVrpModel.Options options,
+            int maxLocations,
+            boolean trustStaticTransportCosts) {
+        return compileInternal(vrp, options, maxLocations, trustStaticTransportCosts, false);
     }
 
     private static CompileResult compileInternal(
             VehicleRoutingProblem vrp,
             FlatVrpModel.Options options,
             int maxLocations,
+            boolean trustStaticTransportCosts,
             boolean checkOnly) {
         if (vrp == null) {
             return new CompileResult(EligibilityResult.ineligible("vrp is null"), null);
@@ -236,7 +263,16 @@ public final class FlatVrpCompiler {
             return new CompileResult(EligibilityResult.ineligible("transportCosts is null"), null);
         }
 
-        // Partition vehicles into distinct transport profiles so each profile gets its own flat (dist, time) table
+        if (!isVerifiedStaticTransportCosts(tc) && !trustStaticTransportCosts) {
+            return new CompileResult(
+                    EligibilityResult.ineligible("unverified custom VehicleRoutingTransportCosts: "
+                            + tc.getClass().getName()
+                            + " (implement StaticTransportCosts or opt in via trustStaticTransportCosts(true))"),
+                    null);
+        }
+
+        // Partition vehicles into distinct transport profiles so each profile gets its own flat (dist, time) table.
+        // Never merge unkeyed custom transport costs across vehicles via sample probing.
         List<Vehicle> profileReps = new ArrayList<>();
         int[] vehProfileIdx = new int[vehicles.size()];
         Map<Object, Integer> profileKeyToIdx = new HashMap<>();
@@ -245,15 +281,8 @@ public final class FlatVrpCompiler {
             Object key = transportProfileKey(tc, v);
             Integer idx = profileKeyToIdx.get(key);
             if (idx == null) {
-                // For custom non-VehicleDependent transport costs, probe sample legs to merge identical profiles
-                if (!(tc instanceof EuclideanCosts || tc instanceof CrowFlyCosts || tc instanceof VehicleDependent)
-                        && !profileReps.isEmpty()) {
-                    idx = findMatchingSampleProfile(tc, v, profileReps, locations);
-                }
-                if (idx == null) {
-                    idx = profileReps.size();
-                    profileReps.add(v);
-                }
+                idx = profileReps.size();
+                profileReps.add(v);
                 profileKeyToIdx.put(key, idx);
             }
             vehProfileIdx[i] = idx;
@@ -568,7 +597,7 @@ public final class FlatVrpCompiler {
             }
         }
 
-        boolean isMatrix = !(tc instanceof EuclideanCosts || tc instanceof CrowFlyCosts);
+        boolean isMatrix = !(tc.getClass() == EuclideanCosts.class || tc.getClass() == CrowFlyCosts.class);
         boolean infinite = vrp.getFleetSize() == VehicleRoutingProblem.FleetSize.INFINITE;
 
         FlatVrpModel model = new FlatVrpModel(
@@ -690,29 +719,54 @@ public final class FlatVrpCompiler {
         return EligibilityResult.ineligible("unsupported job class: " + cls.getName());
     }
 
+    private static boolean isVerifiedStaticTransportCosts(VehicleRoutingTransportCosts tc) {
+        Class<?> cls = tc.getClass();
+        return cls == EuclideanCosts.class
+                || cls == CrowFlyCosts.class
+                || cls == VehicleRoutingTransportCostsMatrix.class
+                || cls == FastVehicleRoutingTransportCostsMatrix.class
+                || tc instanceof StaticTransportCosts;
+    }
+
     private static Object transportProfileKey(VehicleRoutingTransportCosts tc, Vehicle v) {
-        if (tc instanceof EuclideanCosts || tc instanceof CrowFlyCosts) {
+        Class<?> cls = tc.getClass();
+        if (cls == EuclideanCosts.class || cls == CrowFlyCosts.class) {
             return Double.valueOf(v.getType().getMaxVelocity());
+        }
+        if (cls == VehicleRoutingTransportCostsMatrix.class || cls == FastVehicleRoutingTransportCostsMatrix.class) {
+            return "BUILTIN_MATRIX";
         }
         if (tc instanceof VehicleDependent vd) {
             return Arrays.asList(vd.vehicleKey(v), v.getType().getProfile(), v.getType().getMaxVelocity());
         }
-        return Arrays.asList(v.getType().getTypeId(), v.getType().getProfile(), v.getType().getMaxVelocity());
+        if (tc instanceof StaticTransportCosts stc && !stc.isVehicleInstanceDependent()) {
+            return Arrays.asList(v.getType().getTypeId(), v.getType().getProfile(), v.getType().getMaxVelocity());
+        }
+        // Unkeyed custom transport (e.g. via trustStaticTransportCosts(true)) or vehicle-instance-dependent:
+        // never merge distinct vehicles into a shared profile table.
+        return "VEH:" + v.getId();
     }
 
     /**
-     * Generates up to 32 spread (from, to) index pairs covering start, middle, end, and reverse legs
-     * so localized tolls, asymmetric vehicle restrictions, or time-dependent edges are caught early.
+     * Generates up to 48 (from, to) index pairs covering the first 8 consecutive forward/reverse legs,
+     * strided legs across the full range, and cross-span legs so localized tolls, asymmetric vehicle
+     * restrictions, or time-dependent edges are caught early.
      */
     private static int[][] sampleLocationPairs(int n) {
         if (n < 2) return new int[0][0];
-        List<int[]> pairs = new ArrayList<>(32);
-        int maxConsec = Math.min(8, n - 1);
-        int stride = Math.max(1, (n - 1) / maxConsec);
-        for (int i = 0; i < n - 1 && pairs.size() < 16; i += stride) {
-            int j = Math.min(n - 1, i + 1);
-            pairs.add(new int[]{i, j});
-            pairs.add(new int[]{j, i});
+        List<int[]> pairs = new ArrayList<>(48);
+        Set<Long> seen = new HashSet<>(64);
+        int firstConsec = Math.min(8, n - 1);
+        for (int i = 0; i < firstConsec; i++) {
+            addSamplePair(pairs, seen, i, i + 1);
+            addSamplePair(pairs, seen, i + 1, i);
+        }
+        if (n - 1 > firstConsec) {
+            int stride = Math.max(1, (n - 1) / 8);
+            for (int i = firstConsec; i < n - 1 && pairs.size() < 32; i += stride) {
+                addSamplePair(pairs, seen, i, i + 1);
+                addSamplePair(pairs, seen, i + 1, i);
+            }
         }
         // Cross-span pairs (first <-> last, quarters, opposite ends)
         int[][] cross = {
@@ -723,43 +777,27 @@ public final class FlatVrpCompiler {
                 {1, n - 1}, {n - 1, 1}
         };
         for (int[] c : cross) {
-            if (c[0] != c[1] && c[0] >= 0 && c[1] >= 0 && c[0] < n && c[1] < n && pairs.size() < 32) {
-                pairs.add(c);
+            if (c[0] != c[1] && c[0] >= 0 && c[1] >= 0 && c[0] < n && c[1] < n && pairs.size() < 48) {
+                addSamplePair(pairs, seen, c[0], c[1]);
             }
         }
         return pairs.toArray(new int[0][]);
     }
 
-    private static Integer findMatchingSampleProfile(
-            VehicleRoutingTransportCosts tc, Vehicle candidate, List<Vehicle> reps, List<Location> locs) {
-        int n = locs.size();
-        if (n < 2) return 0;
-        int[][] pairs = sampleLocationPairs(n);
-        double t0 = clampVal(candidate.getEarliestDeparture());
-        for (int pIdx = 0; pIdx < reps.size(); pIdx++) {
-            Vehicle rep = reps.get(pIdx);
-            boolean match = true;
-            for (int[] pair : pairs) {
-                Location a = locs.get(pair[0]);
-                Location b = locs.get(pair[1]);
-                double d1 = tc.getDistance(a, b, t0, candidate);
-                double d2 = tc.getDistance(a, b, t0, rep);
-                double tm1 = tc.getTransportTime(a, b, t0, null, candidate);
-                double tm2 = tc.getTransportTime(a, b, t0, null, rep);
-                if (Math.abs(d1 - d2) > 1e-6 * (1.0 + Math.abs(d2))
-                        || Math.abs(tm1 - tm2) > 1e-6 * (1.0 + Math.abs(tm2))) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) return pIdx;
+    private static void addSamplePair(List<int[]> pairs, Set<Long> seen, int from, int to) {
+        long key = (((long) from) << 32) | (to & 0xffffffffL);
+        if (seen.add(key)) {
+            pairs.add(new int[]{from, to});
         }
-        return null;
     }
 
     private static EligibilityResult checkTransportTimeIndependence(
             VehicleRoutingTransportCosts tc, Vehicle rep, List<Location> locs) {
-        if (tc instanceof EuclideanCosts || tc instanceof CrowFlyCosts) {
+        Class<?> cls = tc.getClass();
+        if (cls == EuclideanCosts.class
+                || cls == CrowFlyCosts.class
+                || cls == VehicleRoutingTransportCostsMatrix.class
+                || cls == FastVehicleRoutingTransportCostsMatrix.class) {
             return EligibilityResult.ok();
         }
         int n = locs.size();

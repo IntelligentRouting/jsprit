@@ -436,6 +436,9 @@ public final class FlatVrpModel {
     }
 
     private double computeMaxJobDistance() {
+        if (nVehicles == 0 || nVisits == 0 || nLocs == 0) {
+            return 0.0;
+        }
         double max = 0.0;
         for (int a = 0; a < nJobs; a++) {
             for (int b = 0; b < nJobs; b++) {

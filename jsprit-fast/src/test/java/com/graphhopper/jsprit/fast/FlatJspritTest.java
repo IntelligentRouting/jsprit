@@ -19,6 +19,7 @@ package com.graphhopper.jsprit.fast;
 
 import com.graphhopper.jsprit.core.algorithm.VehicleRoutingAlgorithm;
 import com.graphhopper.jsprit.core.algorithm.box.Jsprit;
+import com.graphhopper.jsprit.core.algorithm.listener.AlgorithmStartsListener;
 import com.graphhopper.jsprit.core.algorithm.listener.IterationEndsListener;
 import com.graphhopper.jsprit.core.algorithm.state.StateManager;
 import com.graphhopper.jsprit.core.algorithm.termination.TimeTermination;
@@ -33,6 +34,7 @@ import com.graphhopper.jsprit.core.problem.cost.VehicleRoutingTransportCosts;
 import com.graphhopper.jsprit.core.problem.driver.Driver;
 import com.graphhopper.jsprit.core.problem.job.Break;
 import com.graphhopper.jsprit.core.problem.job.Delivery;
+import com.graphhopper.jsprit.core.problem.job.EnRouteDelivery;
 import com.graphhopper.jsprit.core.problem.job.Job;
 import com.graphhopper.jsprit.core.problem.job.Pickup;
 import com.graphhopper.jsprit.core.problem.job.Service;
@@ -63,12 +65,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 @DisplayName("FlatJsprit Dual-Oracle & Eligibility Tests")
 class FlatJspritTest {
+
+    private abstract static class StaticForwardTransportCosts
+            extends AbstractForwardVehicleRoutingTransportCosts
+            implements StaticTransportCosts {}
 
     /**
      * Independently verifies every route of a materialized {@link VehicleRoutingProblemSolution}
@@ -355,7 +362,7 @@ class FlatJspritTest {
         Service nearJob = Service.Builder.newInstance("near").setLocation(Location.newInstance(5, 0))
                 .addSizeDimension(0, 1).build();
 
-        VehicleRoutingTransportCosts speedDependentCosts = new AbstractForwardVehicleRoutingTransportCosts() {
+        VehicleRoutingTransportCosts speedDependentCosts = new StaticForwardTransportCosts() {
             @Override
             public double getDistance(Location from, Location to, double departureTime, Vehicle vehicle) {
                 return Math.hypot(
@@ -518,6 +525,7 @@ class FlatJspritTest {
                 })
                 .build();
         assertFalse(FlatJsprit.Builder.newInstance(timeDepVrp).checkEligibility().eligible());
+        assertFalse(FlatJsprit.Builder.newInstance(timeDepVrp).trustStaticTransportCosts(true).checkEligibility().eligible());
 
         // Non-linear toll transport cost
         VehicleRoutingProblem tollVrp = VehicleRoutingProblem.Builder.newInstance()
@@ -540,6 +548,7 @@ class FlatJspritTest {
                 })
                 .build();
         assertFalse(FlatJsprit.Builder.newInstance(tollVrp).checkEligibility().eligible());
+        assertFalse(FlatJsprit.Builder.newInstance(tollVrp).trustStaticTransportCosts(true).checkEligibility().eligible());
 
         // Custom activity costs
         VehicleRoutingProblem customActVrp = VehicleRoutingProblem.Builder.newInstance()
@@ -695,7 +704,7 @@ class FlatJspritTest {
                     time[i][j] = d * (0.5 + rng.nextDouble() * 0.8);
                 }
             }
-            VehicleRoutingTransportCosts matrix = new AbstractForwardVehicleRoutingTransportCosts() {
+            VehicleRoutingTransportCosts matrix = new StaticForwardTransportCosts() {
                 @Override
                 public double getTransportTime(Location from, Location to, double departureTime, Driver driver, Vehicle vehicle) {
                     return time[from.getIndex()][to.getIndex()];
@@ -863,7 +872,7 @@ class FlatJspritTest {
             Map<String, Integer> idxMap = new HashMap<>();
             for (int i = 0; i < nLocs; i++) idxMap.put(locs[i].getId(), i);
 
-            VehicleRoutingTransportCosts tc = new AbstractForwardVehicleRoutingTransportCosts() {
+            VehicleRoutingTransportCosts tc = new StaticForwardTransportCosts() {
                 @Override
                 public double getDistance(Location from, Location to, double t, Vehicle v) {
                     return dist[idxMap.get(from.getId())][idxMap.get(to.getId())];
@@ -1060,5 +1069,427 @@ class FlatJspritTest {
         assertEquals(2, tracker.getMostLikelyReasonCode("bad-tw"), "Expected time window reason code (2)");
         assertEquals(3, tracker.getMostLikelyReasonCode("bad-cap"), "Expected capacity reason code (3)");
         assertEquals(2, tracker.getMostLikelyReasonCode("bad-shift"), "Expected shift-end reason code (2)");
+    }
+
+    @Test
+    @DisplayName("Unkeyed vehicle-dependent custom transport costs never merge vehicles or produce infeasible routes")
+    void unkeyedVehicleDependentTransportCostsNeverProduceInfeasibleRoute() {
+        VehicleTypeImpl sharedType = VehicleTypeImpl.Builder.newInstance("shared-type")
+                .addCapacityDimension(0, 10)
+                .setCostPerDistance(1.0)
+                .setCostPerTransportTime(0.0)
+                .build();
+        Location depot = Location.newInstance(0, 0);
+        Location stop = Location.newInstance(1, 0);
+
+        VehicleImpl vFast = VehicleImpl.Builder.newInstance("vFast")
+                .setType(sharedType)
+                .setStartLocation(depot)
+                .setEarliestStart(0)
+                .setLatestArrival(5.0)
+                .build();
+        VehicleImpl vSlow = VehicleImpl.Builder.newInstance("vSlow")
+                .setType(sharedType)
+                .setStartLocation(depot)
+                .setEarliestStart(0)
+                .setLatestArrival(5.0)
+                .addSkill("special")
+                .build();
+        Service s1 = Service.Builder.newInstance("s1")
+                .setLocation(stop)
+                .addRequiredSkill("special")
+                .build();
+
+        VehicleRoutingTransportCosts perVehicleIdCosts = new AbstractForwardVehicleRoutingTransportCosts() {
+            @Override
+            public double getDistance(Location from, Location to, double departureTime, Vehicle vehicle) {
+                return from.equals(to) ? 0.0 : 1.0;
+            }
+
+            @Override
+            public double getTransportTime(Location from, Location to, double departureTime, Driver driver, Vehicle vehicle) {
+                if (from.equals(to)) return 0.0;
+                return (vehicle != null && "vSlow".equals(vehicle.getId())) ? 10.0 : 1.0;
+            }
+
+            @Override
+            public double getTransportCost(Location from, Location to, double departureTime, Driver driver, Vehicle vehicle) {
+                return getDistance(from, to, departureTime, vehicle);
+            }
+        };
+
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+                .setRoutingCost(perVehicleIdCosts)
+                .addVehicle(vFast)
+                .addVehicle(vSlow)
+                .addJob(s1)
+                .build();
+
+        // STRICT must reject unverified custom transport costs
+        assertThrows(UnsupportedOperationException.class, () ->
+                FlatJsprit.Builder.newInstance(vrp)
+                        .setMode(FlatJsprit.Mode.STRICT)
+                        .buildAlgorithm());
+
+        // AUTO must fall back and return a feasible solution (s1 unassigned because vSlow round trip is 20 > 5)
+        VehicleRoutingAlgorithm autoAlg = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.AUTO)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "20")
+                .buildAlgorithm();
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(autoAlg.searchSolutions());
+        assertValidSolution(vrp, sol);
+        assertEquals(1, sol.getUnassignedJobs().size(), "s1 must be unassigned because vSlow violates shift limit");
+
+        // Even with trustStaticTransportCosts(true), unkeyed vehicles must NOT be merged into one table
+        FlatJsprit.FlatVehicleRoutingAlgorithm trustedAlg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .trustStaticTransportCosts(true)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "20")
+                .buildAlgorithm();
+        VehicleRoutingProblemSolution trustedSol = Solutions.bestOf(trustedAlg.searchSolutions());
+        assertTrue(trustedAlg.usedFastPath());
+        assertValidSolution(vrp, trustedSol);
+        assertEquals(1, trustedSol.getUnassignedJobs().size(),
+                "With trustStaticTransportCosts(true), vFast and vSlow must get distinct tables so s1 stays unassigned");
+    }
+
+    @Test
+    @DisplayName("Time-dependent custom transport costs with narrow spike never slip past probes")
+    void customTimeDependentTransportCostsNeverSlipPastProbes() {
+        VehicleTypeImpl type = VehicleTypeImpl.Builder.newInstance("van")
+                .addCapacityDimension(0, 10)
+                .setCostPerDistance(1.0)
+                .setCostPerTransportTime(0.0)
+                .build();
+        Location depot = Location.Builder.newInstance().setId("depot").setCoordinate(Coordinate.newInstance(0, 0)).build();
+        Location stop = Location.Builder.newInstance().setId("stop").setCoordinate(Coordinate.newInstance(1, 0)).build();
+
+        VehicleImpl v = VehicleImpl.Builder.newInstance("v1")
+                .setType(type)
+                .setStartLocation(depot)
+                .setEarliestStart(0)
+                .setLatestArrival(5.0)
+                .build();
+        Service s1 = Service.Builder.newInstance("s1")
+                .setLocation(stop)
+                .build();
+
+        // Outbound depot->stop takes 1.0 always. Return stop->depot takes 1.0 at t=0, t=2.5, t=3600 (all 3 probe times),
+        // but takes 10.0 at t=1.0 when the vehicle actually departs stop!
+        VehicleRoutingTransportCosts sneakyTimeDep = new AbstractForwardVehicleRoutingTransportCosts() {
+            @Override
+            public double getDistance(Location from, Location to, double departureTime, Vehicle vehicle) {
+                return from.equals(to) ? 0.0 : 1.0;
+            }
+
+            @Override
+            public double getTransportTime(Location from, Location to, double departureTime, Driver driver, Vehicle vehicle) {
+                if (from.equals(to)) return 0.0;
+                if ("stop".equals(from.getId()) && "depot".equals(to.getId())
+                        && departureTime >= 0.5 && departureTime <= 2.0) {
+                    return 10.0;
+                }
+                return 1.0;
+            }
+
+            @Override
+            public double getTransportCost(Location from, Location to, double departureTime, Driver driver, Vehicle vehicle) {
+                return getDistance(from, to, departureTime, vehicle);
+            }
+        };
+
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+                .setRoutingCost(sneakyTimeDep)
+                .addVehicle(v)
+                .addJob(s1)
+                .build();
+
+        assertThrows(UnsupportedOperationException.class, () ->
+                FlatJsprit.Builder.newInstance(vrp)
+                        .setMode(FlatJsprit.Mode.STRICT)
+                        .buildAlgorithm());
+
+        VehicleRoutingAlgorithm autoAlg = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.AUTO)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "20")
+                .buildAlgorithm();
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(autoAlg.searchSolutions());
+        assertValidSolution(vrp, sol);
+        assertEquals(1, sol.getUnassignedJobs().size(), "s1 must be unassigned because return leg takes 10.0 at t=1.0");
+    }
+
+    @Test
+    @DisplayName("Empty fleet with multiple jobs returns all jobs unassigned without crashing")
+    void emptyFleetWithMultipleJobsReturnsAllUnassigned() {
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+                .addJob(Service.Builder.newInstance("j1").setLocation(Location.newInstance(1, 0)).build())
+                .addJob(Service.Builder.newInstance("j2").setLocation(Location.newInstance(2, 0)).build())
+                .addJob(Service.Builder.newInstance("j3").setLocation(Location.newInstance(3, 0)).build())
+                .build();
+
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "10")
+                .buildAlgorithm();
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+        assertTrue(alg.usedFastPath());
+        assertTrue(sol.getRoutes().isEmpty());
+        assertEquals(3, sol.getUnassignedJobs().size());
+    }
+
+    @Test
+    @DisplayName("Composite listener implementing both AlgorithmStartsListener and IterationEndsListener triggers fallback")
+    void compositeStartAndIterationListenerTriggersFallback() {
+        VehicleImpl v = VehicleImpl.Builder.newInstance("v").setStartLocation(Location.newInstance(0, 0)).build();
+        Service s1 = Service.Builder.newInstance("s1").setLocation(Location.newInstance(10, 0)).build();
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(v).addJob(s1).build();
+
+        AtomicBoolean started = new AtomicBoolean(false);
+        AtomicInteger iterations = new AtomicInteger(0);
+        class CompositeListener implements AlgorithmStartsListener, IterationEndsListener {
+            @Override
+            public void informAlgorithmStarts(VehicleRoutingProblem p, VehicleRoutingAlgorithm a, java.util.Collection<VehicleRoutingProblemSolution> sols) {
+                started.set(true);
+            }
+
+            @Override
+            public void informIterationEnds(int i, VehicleRoutingProblem p, java.util.Collection<VehicleRoutingProblemSolution> sols) {
+                iterations.incrementAndGet();
+            }
+        }
+
+        // AUTO mode must fall back and invoke both callbacks
+        FlatJsprit.FlatVehicleRoutingAlgorithm autoAlg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.AUTO)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "10")
+                .buildAlgorithm();
+        autoAlg.addListener(new CompositeListener());
+        autoAlg.searchSolutions();
+        assertFalse(autoAlg.usedFastPath(), "Composite start+iteration listener must fall back to jsprit-core");
+        assertTrue(started.get(), "AlgorithmStartsListener must be called");
+        assertEquals(10, iterations.get(), "IterationEndsListener must be called every iteration");
+
+        // STRICT mode must reject composite iteration listener
+        FlatJsprit.FlatVehicleRoutingAlgorithm strictAlg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "10")
+                .buildAlgorithm();
+        strictAlg.addListener(new CompositeListener());
+        assertThrows(UnsupportedOperationException.class, strictAlg::searchSolutions);
+    }
+
+    @Test
+    @DisplayName("EnRouteDelivery insertion can switch route to a cheaper smaller-capacity vehicle")
+    void enRouteDeliveryCanSwitchToSmallerCapacityVehicle() {
+        Location depot = Location.newInstance(0, 0);
+        VehicleTypeImpl bigType = VehicleTypeImpl.Builder.newInstance("big")
+                .addCapacityDimension(0, 20)
+                .setFixedCost(1000.0)
+                .setCostPerDistance(1.0)
+                .build();
+        VehicleTypeImpl smallType = VehicleTypeImpl.Builder.newInstance("small")
+                .addCapacityDimension(0, 10)
+                .setFixedCost(10.0)
+                .setCostPerDistance(1.0)
+                .build();
+        VehicleImpl vBig = VehicleImpl.Builder.newInstance("vBig").setType(bigType).setStartLocation(depot).build();
+        VehicleImpl vSmall = VehicleImpl.Builder.newInstance("vSmall").setType(smallType).setStartLocation(depot).build();
+
+        Pickup p1 = Pickup.Builder.newInstance("p1").setLocation(Location.newInstance(1, 0)).addSizeDimension(0, 10).build();
+        Pickup p2 = Pickup.Builder.newInstance("p2").setLocation(Location.newInstance(3, 0)).addSizeDimension(0, 10).build();
+        EnRouteDelivery ed = EnRouteDelivery.Builder.newInstance("ed").setLocation(Location.newInstance(2, 0)).addSizeDimension(0, 10).build();
+
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(vBig).addVehicle(vSmall)
+                .addJob(p1).addJob(p2).addJob(ed)
+                .build();
+
+        FlatVrpCompiler.CompileResult compiled = FlatVrpCompiler.compile(vrp, new FlatVrpModel.Options(), 64);
+        assertTrue(compiled.eligibility().eligible());
+        FlatVrpModel model = compiled.compiled().getModel();
+
+        // Build starting state: route 0 on vBig serves [p1, p2] (peakLoad=20); ed is unassigned; vSmall (cap=10) is free.
+        FlatVrpModel.Route r0 = new FlatVrpModel.Route(0, 4);
+        r0.push(model.jobFirst[0]);
+        r0.push(model.jobFirst[1]);
+        FlatVrpSchedule.Workspace w = new FlatVrpSchedule.Workspace(model);
+        FlatVrpSchedule.evaluate(model, 0, r0.stops, r0.len, w, false, r0.score);
+        assertTrue(r0.score.ok);
+
+        FlatVrpModel.Solution sol = new FlatVrpModel.Solution(2, model.nJobs);
+        sol.routes[0] = r0;
+        sol.routeCount = 1;
+        sol.unassigned[0] = 2; // ed
+        sol.unassignedCount = 1;
+
+        FlatVrpInsertion.Fleet fleet = new FlatVrpInsertion.Fleet(model);
+        FlatVrpInsertion.FreePool pool = new FlatVrpInsertion.FreePool(model, fleet);
+        FlatVrpInsertion.Cache cache = new FlatVrpInsertion.Cache(fleet);
+        FlatVrpInsertion.InsertionState state = new FlatVrpInsertion.InsertionState(fleet, 2);
+        FlatVrpInsertion.recreate(model, fleet, FlatVrpPolicy.STANDARD, sol,
+                FlatVrpInsertion.METHOD_REGRET, pool, cache, state, w, new FlatVrpRuin.Rng(1L));
+
+        assertEquals(0, sol.unassignedCount, "EnRouteDelivery must be inserted");
+        assertEquals(1, sol.routeCount);
+        assertEquals("vSmall", model.vehId[sol.routes[0].vehicle],
+                "Inserting EnRouteDelivery between p1 and p2 lowers peak load to 10 and must allow switching to cheaper vSmall");
+    }
+
+    @Test
+    @DisplayName("Sample probes cover first 8 consecutive pairs even at 17 locations")
+    void sampleProbesCoverFirstEightConsecutivePairsAtSeventeenLocations() {
+        Location[] locs = new Location[17];
+        for (int i = 0; i < 17; i++) {
+            locs[i] = Location.Builder.newInstance()
+                    .setId("L" + i)
+                    .setIndex(i)
+                    .setCoordinate(Coordinate.newInstance(i * 2.0, 0.0))
+                    .build();
+        }
+        VehicleTypeImpl type = VehicleTypeImpl.Builder.newInstance("van")
+                .addCapacityDimension(0, 100)
+                .setCostPerDistance(1.0)
+                .setCostPerTransportTime(0.0)
+                .build();
+        VehicleRoutingProblem.Builder b = VehicleRoutingProblem.Builder.newInstance()
+                .addVehicle(VehicleImpl.Builder.newInstance("v1").setType(type).setStartLocation(locs[0]).build());
+        for (int i = 1; i < 17; i++) {
+            b.addJob(Service.Builder.newInstance("j" + i).setLocation(locs[i]).build());
+        }
+        // Non-linear toll ONLY on pair (L1, L2) — dropped at n=17 when stride=2
+        b.setRoutingCost(new StaticForwardTransportCosts() {
+            @Override
+            public double getDistance(Location from, Location to, double dep, Vehicle v) {
+                return Math.abs(from.getIndex() - to.getIndex()) * 2.0;
+            }
+
+            @Override
+            public double getTransportTime(Location from, Location to, double dep, Driver d, Vehicle v) {
+                return getDistance(from, to, dep, v);
+            }
+
+            @Override
+            public double getTransportCost(Location from, Location to, double dep, Driver d, Vehicle v) {
+                double dVal = getDistance(from, to, dep, v);
+                if (from.getIndex() == 1 && to.getIndex() == 2) {
+                    return dVal + 100.0; // flat toll on (1, 2)
+                }
+                return dVal;
+            }
+        });
+        VehicleRoutingProblem vrp = b.build();
+
+        assertFalse(FlatJsprit.Builder.newInstance(vrp).checkEligibility().eligible(),
+                "Sample probes at n=17 must still check consecutive pair (1, 2) and detect non-linear toll");
+    }
+
+    @Test
+    @DisplayName("Overriding an ineligible property with a supported value restores fast-path eligibility")
+    void overridingIneligiblePropertyRestoresEligibility() {
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(VehicleImpl.Builder.newInstance("v").setStartLocation(Location.newInstance(0, 0)).build())
+                .addJob(Service.Builder.newInstance("s1").setLocation(Location.newInstance(10, 0)).build())
+                .build();
+
+        FlatJsprit.Builder builder = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setProperty(Jsprit.Parameter.FAST_REGRET, "false")
+                .setProperty(Jsprit.Parameter.FAST_REGRET, "true")
+                .setProperty(Jsprit.Parameter.ITERATIONS, "20");
+
+        assertTrue(builder.checkEligibility().eligible(),
+                "Re-enabling FAST_REGRET=true after FAST_REGRET=false must restore eligibility");
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) builder.buildAlgorithm();
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+        assertTrue(alg.usedFastPath());
+        assertValidSolution(vrp, sol);
+    }
+
+    @Test
+    @DisplayName("Parallel multi-start handles Integer.MAX_VALUE iterations without int overflow")
+    void parallelThreadsHandlesIntegerMaxValueIterationsWithoutOverflow() {
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(VehicleImpl.Builder.newInstance("v").setStartLocation(Location.newInstance(0, 0)).build())
+                .addJob(Service.Builder.newInstance("s1").setLocation(Location.newInstance(10, 0)).build())
+                .addJob(Service.Builder.newInstance("s2").setLocation(Location.newInstance(20, 0)).build())
+                .build();
+
+        AtomicInteger totalIters = new AtomicInteger(0);
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setProperty(Jsprit.Parameter.ITERATIONS, String.valueOf(Integer.MAX_VALUE))
+                .setProperty(Jsprit.Parameter.THREADS, "4")
+                .setPolicyFactory(m -> new FlatVrpPolicy() {
+                    @Override
+                    public boolean shouldStop(int iteration, double cost, boolean accepted, double bestCost) {
+                        totalIters.incrementAndGet();
+                        return iteration >= 25;
+                    }
+                })
+                .buildAlgorithm();
+
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+        assertTrue(alg.usedFastPath());
+        assertValidSolution(vrp, sol);
+        assertTrue(totalIters.get() >= 100,
+                "4 workers running 25 iterations each must execute 100 iterations, got " + totalIters.get());
+    }
+
+    @Test
+    @DisplayName("Parallel multi-start stops background workers promptly before throwing on worker-0 failure")
+    void parallelWorkerCancellationStopsBackgroundWorkersOnFailure() throws Exception {
+        VehicleRoutingProblem.Builder b = VehicleRoutingProblem.Builder.newInstance()
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(VehicleImpl.Builder.newInstance("v").setStartLocation(Location.newInstance(0, 0)).build());
+        for (int i = 0; i < 15; i++) {
+            b.addJob(Service.Builder.newInstance("j" + i).setLocation(Location.newInstance(i + 1, i % 3)).build());
+        }
+        VehicleRoutingProblem vrp = b.build();
+
+        Thread callerThread = Thread.currentThread();
+        AtomicInteger bgWorkerIters = new AtomicInteger(0);
+        java.util.concurrent.CountDownLatch bgStarted = new java.util.concurrent.CountDownLatch(1);
+
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "20000")
+                .setProperty(Jsprit.Parameter.THREADS, "4")
+                .setPolicyFactory(m -> {
+                    if (Thread.currentThread() == callerThread) {
+                        // Wait briefly so at least one background worker is actively iterating, then fail on worker 0
+                        try {
+                            bgStarted.await(1, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                        throw new IllegalStateException("Simulated worker-0 policy failure");
+                    }
+                    return new FlatVrpPolicy() {
+                        @Override
+                        public boolean shouldStop(int iteration, double cost, boolean accepted, double bestCost) {
+                            bgStarted.countDown();
+                            bgWorkerIters.incrementAndGet();
+                            return false;
+                        }
+                    };
+                })
+                .buildAlgorithm();
+
+        assertThrows(IllegalStateException.class, alg::searchSolutions);
+        int countAtReturn = bgWorkerIters.get();
+        Thread.sleep(80);
+        int countAfterSleep = bgWorkerIters.get();
+        assertEquals(countAtReturn, countAfterSleep,
+                "Background workers must be stopped before searchSolutions() throws; saw "
+                        + (countAfterSleep - countAtReturn) + " extra callbacks after exception");
     }
 }

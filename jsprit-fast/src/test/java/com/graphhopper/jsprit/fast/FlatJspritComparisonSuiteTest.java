@@ -58,7 +58,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * verify oracle validity across every scenario.</p>
  */
 @DisplayName("FlatJsprit vs jsprit-core Comparison Suite")
-public class FlatJspritComparisonSuite {
+public class FlatJspritComparisonSuiteTest {
 
     public record Scenario(
             String name,
@@ -87,7 +87,9 @@ public class FlatJspritComparisonSuite {
     /**
      * Deterministic asymmetric road-like matrix (no triangle inequality guarantee) keyed by location ID.
      */
-    private static final class AsymmetricRoadMatrix extends AbstractForwardVehicleRoutingTransportCosts {
+    private static final class AsymmetricRoadMatrix
+            extends AbstractForwardVehicleRoutingTransportCosts
+            implements StaticTransportCosts {
         private final Map<String, Integer> locIdx;
         private final double[][] dist;
         private final double[][] time;
