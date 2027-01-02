@@ -22,7 +22,9 @@ import com.graphhopper.jsprit.core.algorithm.box.Jsprit;
 import com.graphhopper.jsprit.core.algorithm.listener.AlgorithmStartsListener;
 import com.graphhopper.jsprit.core.algorithm.listener.IterationEndsListener;
 import com.graphhopper.jsprit.core.algorithm.state.StateManager;
+import com.graphhopper.jsprit.core.algorithm.termination.IterationWithoutImprovementTermination;
 import com.graphhopper.jsprit.core.algorithm.termination.TimeTermination;
+import com.graphhopper.jsprit.core.algorithm.termination.VariationCoefficientTermination;
 import com.graphhopper.jsprit.core.problem.Capacity;
 import com.graphhopper.jsprit.core.problem.Location;
 import com.graphhopper.jsprit.core.problem.VehicleRoutingProblem;
@@ -1491,5 +1493,158 @@ class FlatJspritTest {
         assertEquals(countAtReturn, countAfterSleep,
                 "Background workers must be stopped before searchSolutions() throws; saw "
                         + (countAfterSleep - countAtReturn) + " extra callbacks after exception");
+    }
+
+    @Test
+    @DisplayName("IterationWithoutImprovementTermination runs natively on fast path and stops early")
+    void iterationWithoutImprovementTerminationWorksOnFastPath() {
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(VehicleImpl.Builder.newInstance("v").setStartLocation(Location.newInstance(0, 0)).build())
+                .addJob(Service.Builder.newInstance("s1").setLocation(Location.newInstance(5, 0)).build())
+                .addJob(Service.Builder.newInstance("s2").setLocation(Location.newInstance(10, 0)).build())
+                .addJob(Service.Builder.newInstance("s3").setLocation(Location.newInstance(15, 0)).build())
+                .build();
+
+        AtomicInteger executedIters = new AtomicInteger(0);
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setSeed(42L)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "50000")
+                .setProperty(Jsprit.Parameter.THRESHOLD_INI, "0.0")
+                .setPolicy(new FlatVrpPolicy() {
+                    @Override
+                    public boolean shouldStop(int iteration, double cost, boolean accepted, double bestCost) {
+                        executedIters.set(iteration);
+                        return false;
+                    }
+                })
+                .buildAlgorithm();
+        alg.addTerminationCriterion(new IterationWithoutImprovementTermination(20));
+
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+        assertTrue(alg.usedFastPath(), "IterationWithoutImprovementTermination must run on fast path");
+        assertValidSolution(vrp, sol);
+        assertTrue(executedIters.get() > 0 && executedIters.get() < 5000,
+                "Expected early termination well below 50000 iterations, ran " + executedIters.get());
+    }
+
+    @Test
+    @DisplayName("VariationCoefficientTermination runs natively on fast path when added as listener and termination")
+    void variationCoefficientTerminationWorksOnFastPath() {
+        VehicleRoutingProblem vrp = VehicleRoutingProblem.Builder.newInstance()
+                .setRoutingCost(new EuclideanCosts())
+                .addVehicle(VehicleImpl.Builder.newInstance("v").setStartLocation(Location.newInstance(0, 0)).build())
+                .addJob(Service.Builder.newInstance("s1").setLocation(Location.newInstance(5, 0)).build())
+                .addJob(Service.Builder.newInstance("s2").setLocation(Location.newInstance(10, 0)).build())
+                .addJob(Service.Builder.newInstance("s3").setLocation(Location.newInstance(15, 0)).build())
+                .build();
+
+        AtomicInteger executedIters = new AtomicInteger(0);
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setSeed(42L)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "50000")
+                .setPolicy(new FlatVrpPolicy() {
+                    @Override
+                    public boolean shouldStop(int iteration, double cost, boolean accepted, double bestCost) {
+                        executedIters.set(iteration);
+                        return false;
+                    }
+                })
+                .buildAlgorithm();
+        VariationCoefficientTermination vct = new VariationCoefficientTermination(20, 0.01);
+        alg.addListener(vct);
+        alg.addTerminationCriterion(vct);
+
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+        assertTrue(alg.usedFastPath(), "VariationCoefficientTermination must run on fast path");
+        assertValidSolution(vrp, sol);
+        assertTrue(executedIters.get() > 0 && executedIters.get() < 5000,
+                "Expected early termination well below 50000 iterations, ran " + executedIters.get());
+    }
+
+    @Test
+    @DisplayName("REGRET_K_STRATEGY (sum, avg, max) runs natively on fast path and rejects invalid values")
+    void regretKStrategyWorksNativelyOnFastPath() {
+        VehicleRoutingProblem.Builder b = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+                .setRoutingCost(new EuclideanCosts());
+        VehicleTypeImpl type = VehicleTypeImpl.Builder.newInstance("van")
+                .addCapacityDimension(0, 20)
+                .setFixedCost(50.0)
+                .setCostPerDistance(1.0)
+                .build();
+        for (int v = 0; v < 4; v++) {
+            b.addVehicle(VehicleImpl.Builder.newInstance("v" + v).setType(type)
+                    .setStartLocation(Location.newInstance(0, 0)).build());
+        }
+        for (int i = 0; i < 16; i++) {
+            b.addJob(Service.Builder.newInstance("j" + i)
+                    .setLocation(Location.newInstance((i + 1) * 3, (i % 4) * 5))
+                    .addSizeDimension(0, 2)
+                    .build());
+        }
+        VehicleRoutingProblem vrp = b.build();
+
+        for (String strategy : new String[]{"sum", "avg", "max"}) {
+            FlatJsprit.Builder builder = FlatJsprit.Builder.newInstance(vrp)
+                    .setMode(FlatJsprit.Mode.STRICT)
+                    .setSeed(42L)
+                    .setProperty(Jsprit.Parameter.ITERATIONS, "100")
+                    .setProperty(Jsprit.Parameter.REGRET_K, "4")
+                    .setProperty(Jsprit.Parameter.REGRET_K_STRATEGY, strategy);
+            assertTrue(builder.checkEligibility().eligible(), "REGRET_K_STRATEGY=" + strategy + " must be eligible");
+            FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) builder.buildAlgorithm();
+            VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+            assertTrue(alg.usedFastPath());
+            assertValidSolution(vrp, sol);
+            assertTrue(sol.getUnassignedJobs().isEmpty());
+        }
+
+        assertFalse(FlatJsprit.Builder.newInstance(vrp)
+                .setProperty(Jsprit.Parameter.REGRET_K_STRATEGY, "unknown_strategy")
+                .checkEligibility().eligible(), "Unknown REGRET_K_STRATEGY must be ineligible");
+    }
+
+    @Test
+    @DisplayName("String ruin (SISR) removes contiguous unlocked job strings without duplicates")
+    void stringRuinRemovesValidUnlockedJobsWithinBounds() {
+        VehicleRoutingProblem.Builder b = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+                .setRoutingCost(new EuclideanCosts());
+        VehicleTypeImpl type = VehicleTypeImpl.Builder.newInstance("van")
+                .addCapacityDimension(0, 100)
+                .setCostPerDistance(1.0)
+                .build();
+        b.addVehicle(VehicleImpl.Builder.newInstance("v1").setType(type)
+                .setStartLocation(Location.newInstance(0, 0)).build());
+        b.addVehicle(VehicleImpl.Builder.newInstance("v2").setType(type)
+                .setStartLocation(Location.newInstance(0, 0)).build());
+        for (int i = 0; i < 30; i++) {
+            b.addJob(Service.Builder.newInstance("j" + i)
+                    .setLocation(Location.newInstance(i + 1, (i % 5) * 2))
+                    .addSizeDimension(0, 1)
+                    .build());
+        }
+        VehicleRoutingProblem vrp = b.build();
+
+        FlatVrpModel model = FlatVrpCompiler.compile(vrp, new FlatVrpModel.Options(), 64).compiled().getModel();
+        FlatVrpModel.Route r1 = new FlatVrpModel.Route(0, 15);
+        FlatVrpModel.Route r2 = new FlatVrpModel.Route(1, 15);
+        for (int i = 0; i < 15; i++) r1.push(model.jobFirst[i]);
+        for (int i = 15; i < 30; i++) r2.push(model.jobFirst[i]);
+        FlatVrpModel.Route[] routes = {r1, r2};
+
+        FlatVrpSchedule.Workspace w = new FlatVrpSchedule.Workspace(model);
+        FlatVrpRuin.RuinWorkspace rw = new FlatVrpRuin.RuinWorkspace(model);
+        FlatVrpRuin.Rng rng = new FlatVrpRuin.Rng(1234L);
+
+        int removed = FlatVrpRuin.ruin(model, routes, 2, FlatVrpRuin.RUIN_STRING, 12, w, rw, rng);
+        assertTrue(removed > 0 && removed <= 12, "String ruin must remove 1..12 jobs, got " + removed);
+        Set<Integer> unique = new HashSet<>();
+        for (int i = 0; i < removed; i++) {
+            assertTrue(unique.add(rw.removed[i]), "String ruin must not return duplicate jobs");
+        }
     }
 }

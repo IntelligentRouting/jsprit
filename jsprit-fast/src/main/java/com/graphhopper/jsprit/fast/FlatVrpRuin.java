@@ -30,6 +30,7 @@ public final class FlatVrpRuin {
     public static final int RUIN_RANDOM = 1;
     public static final int RUIN_WORST = 2;
     public static final int RUIN_CLUSTERS = 3;
+    public static final int RUIN_STRING = 4;
 
     /** Deterministic SplitMix64 PRNG with zero object allocations. */
     public static final class Rng {
@@ -103,12 +104,13 @@ public final class FlatVrpRuin {
         int[] rankJob = new int[128];
         double[] rankVal = new double[128];
 
-        // DBSCAN cluster scratch
+        // DBSCAN cluster / SISR string scratch
         int[] members;
         int[] labels;
         int[] neighbors;
         int[] queue;
         int[] batch;
+        int[] stringSeq;
 
         final FlatVrpModel.Score scratchScore = new FlatVrpModel.Score();
 
@@ -126,6 +128,13 @@ public final class FlatVrpRuin {
             this.neighbors = new int[nJobs];
             this.queue = new int[nJobs];
             this.batch = new int[nJobs];
+            this.stringSeq = new int[Math.max(16, p.nVisits)];
+        }
+
+        void ensureStringSeq(int need) {
+            if (stringSeq.length < need) {
+                stringSeq = new int[Math.max(need, stringSeq.length * 2)];
+            }
         }
 
         void ensurePoints(int need) {
@@ -199,6 +208,7 @@ public final class FlatVrpRuin {
             case RUIN_WORST -> worstRuin(p, routes, routeCount, jobs, jobCount, n, work, rw);
             case RUIN_RADIAL_DYNAMIC -> radialDynamic(p, routes, routeCount, count, work, rw, rng);
             case RUIN_CLUSTERS -> clusterRuin(p, routes, routeCount, jobs, jobCount, n, rw, rng);
+            case RUIN_STRING -> stringRuin(p, routes, routeCount, jobs, jobCount, n, rw, rng);
             default -> 0;
         };
     }
@@ -405,6 +415,97 @@ public final class FlatVrpRuin {
             for (int k = 0; k < batchCount; k++) {
                 rw.removed[outCount++] = rw.batch[k];
                 if (outCount == n) return outCount;
+            }
+            if (batchCount > 0) {
+                seed = rw.batch[rng.nextInt(batchCount)];
+            }
+        }
+        return outCount;
+    }
+
+    /**
+     * Slack Induction by String Removals (SISR): starts on a random job's route, removes a
+     * contiguous (or split) string of stops around the anchor, then hops to the nearest
+     * untouched route until the removal budget or route limit (1..5) is reached.
+     */
+    private static int stringRuin(
+            FlatVrpModel p, FlatVrpModel.Route[] routes, int routeCount,
+            int[] jobs, int jobCount, int n, RuinWorkspace rw, Rng rng) {
+        rw.ensureRoutes(routeCount);
+        Arrays.fill(rw.touched, 0, routeCount, false);
+        for (int r = 0; r < routeCount; r++) {
+            FlatVrpModel.Route route = routes[r];
+            for (int i = 0; i < route.len; i++) {
+                rw.owner[p.visitJob[route.stops[i]]] = r;
+            }
+        }
+        Arrays.fill(rw.taken, 0, p.nJobs, false);
+
+        int outCount = 0;
+        int seed = jobs[rng.nextInt(jobCount)];
+        int routeLimit = Math.min(routeCount, rng.range(1, 6));
+
+        for (int step = 0; step < routeLimit; step++) {
+            int anchor = seed;
+            if (rw.touched[rw.owner[seed]]) {
+                double nearest = Double.MAX_VALUE;
+                for (int k = 0; k < jobCount; k++) {
+                    int j = jobs[k];
+                    if (rw.touched[rw.owner[j]]) continue;
+                    double d = p.jobDistance(seed, j);
+                    if (d < nearest) {
+                        nearest = d;
+                        anchor = j;
+                    }
+                }
+            }
+            int r = rw.owner[anchor];
+            if (rw.touched[r]) break;
+            rw.touched[r] = true;
+
+            FlatVrpModel.Route route = routes[r];
+            rw.ensureStringSeq(route.len);
+            int seedVisit = p.jobFirst[anchor];
+            if (p.jobPaired[anchor]) {
+                seedVisit += rng.nextInt(2);
+            }
+            int seqLen = 0;
+            int at = 0;
+            for (int i = 0; i < route.len; i++) {
+                int visit = route.stops[i];
+                int j = p.visitJob[visit];
+                if (p.jobLocked[j]) continue;
+                if (visit == seedVisit) at = seqLen;
+                rw.stringSeq[seqLen++] = j;
+            }
+            if (seqLen == 0) continue;
+
+            int remaining = n - outCount;
+            int length = Math.min(Math.min(remaining, rng.range(10, 30)), seqLen);
+            if (length <= 0) break;
+            int gap = 0;
+            if (length < seqLen && rng.nextInt(2) == 1) {
+                gap = 1;
+                while (gap + length < seqLen && rng.nextDouble() >= 0.01) {
+                    gap++;
+                }
+            }
+            int span = length + gap;
+            int lo = at + 1 > span ? (at + 1 - span) : 0;
+            int hi = Math.min(at, seqLen - span);
+            int start = lo < hi ? rng.range(lo, hi + 1) : lo;
+            int keep = rng.nextInt(length);
+
+            int batchCount = 0;
+            for (int i = 0; i < span; i++) {
+                if (i >= keep && i < keep + gap) continue;
+                int j = rw.stringSeq[start + i];
+                if (!rw.taken[j]) {
+                    rw.taken[j] = true;
+                    rw.batch[batchCount++] = j;
+                    rw.removed[outCount++] = j;
+                    if (outCount == n) return outCount;
+                }
             }
             if (batchCount > 0) {
                 seed = rw.batch[rng.nextInt(batchCount)];

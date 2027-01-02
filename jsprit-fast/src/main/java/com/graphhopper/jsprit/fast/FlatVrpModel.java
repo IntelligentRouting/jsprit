@@ -50,6 +50,10 @@ public final class FlatVrpModel {
     public static final int VIOL_SHIFT = 10;
     public static final int VIOL_DURATION = 11;
 
+    public static final int REGRET_SUM = 0;
+    public static final int REGRET_AVG = 1;
+    public static final int REGRET_MAX = 2;
+
     public static final class Rest {
         public final String id;
         public final int loc; // -1 if no fixed location
@@ -74,6 +78,7 @@ public final class FlatVrpModel {
         public double threshold = 0.03;
         public double alpha = 0.15;
         public int regretK = 2;
+        public int regretKStrategy = REGRET_SUM;
         public boolean vehicleSwitch = true;
         public boolean backhauls = false;
         public boolean pickupsFirst = false;

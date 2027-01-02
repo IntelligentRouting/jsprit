@@ -143,6 +143,7 @@ public final class FlatVrpSearch {
         FlatVrpInsertion.InsertionState state = new FlatVrpInsertion.InsertionState(fleet, p.options.regretK);
 
         FlatVrpModel.Solution current = initialSolution(p, fleet, policy, pool, cache, state, w, rng);
+        policy.onSearchStart(current.cost);
         double threshold = Math.abs(current.cost) * p.options.threshold;
         FlatVrpModel.Solution best = current.copy();
         FlatVrpModel.Solution candidate = new FlatVrpModel.Solution(Math.max(8, current.routeCount + 4), p.nJobs);
@@ -156,12 +157,13 @@ public final class FlatVrpSearch {
             if (cancelled != null && (cancelled.get() || Thread.currentThread().isInterrupted())) {
                 break;
             }
-            int op = rng.nextInt(7);
+            int op = rng.nextInt(8);
             int strategy = switch (op) {
                 case 0 -> FlatVrpRuin.RUIN_RADIAL_DYNAMIC;
                 case 1, 2 -> FlatVrpRuin.RUIN_RANDOM;
                 case 3, 4 -> FlatVrpRuin.RUIN_WORST;
-                default -> FlatVrpRuin.RUIN_CLUSTERS;
+                case 5 -> FlatVrpRuin.RUIN_CLUSTERS;
+                default -> FlatVrpRuin.RUIN_STRING;
             };
             int method = op == 1 ? FlatVrpInsertion.METHOD_BEST : FlatVrpInsertion.METHOD_REGRET;
             int count;
@@ -180,7 +182,7 @@ public final class FlatVrpSearch {
             double cost = next.cost;
             double progress = (double) (i + 1) / rounds;
             double slack = threshold * Math.exp((-progress / p.options.alpha) * LN2);
-            boolean accepted = reused && cost <= current.cost + slack;
+            boolean accepted = reused && cost < current.cost + slack;
 
             if (reused && (cost < best.cost || (cost == best.cost && next.unassignedCount < best.unassignedCount))) {
                 copySolutionInto(next, best);
