@@ -33,10 +33,12 @@ import com.graphhopper.jsprit.core.algorithm.termination.PrematureAlgorithmTermi
 import com.graphhopper.jsprit.core.algorithm.termination.TimeTermination;
 import com.graphhopper.jsprit.core.problem.VehicleRoutingProblem;
 import com.graphhopper.jsprit.core.problem.constraint.ConstraintManager;
+import com.graphhopper.jsprit.core.problem.job.Job;
 import com.graphhopper.jsprit.core.problem.solution.SolutionCostCalculator;
 import com.graphhopper.jsprit.core.problem.solution.VehicleRoutingProblemSolution;
 import com.graphhopper.jsprit.core.problem.solution.spec.SolutionSpec;
 import com.graphhopper.jsprit.core.problem.vehicle.VehicleFleetManager;
+import com.graphhopper.jsprit.core.util.UnassignedJobReasonTracker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -343,6 +345,7 @@ public final class FlatJsprit {
         private final Jsprit.Builder fallbackBuilder;
 
         private final List<VehicleRoutingAlgorithmListener> attachedListeners = new ArrayList<>();
+        private final List<UnassignedJobReasonTracker> reasonTrackers = new ArrayList<>();
         private final List<AlgorithmEventListener> attachedEventListeners = new ArrayList<>();
         private final List<PrematureAlgorithmTermination> terminations = new ArrayList<>();
         private final List<VehicleRoutingProblemSolution> addedInitialSolutions = new ArrayList<>();
@@ -392,6 +395,10 @@ public final class FlatJsprit {
         @Override
         public void addListener(VehicleRoutingAlgorithmListener l) {
             attachedListeners.add(l);
+            if (l instanceof UnassignedJobReasonTracker tracker) {
+                reasonTrackers.add(tracker);
+                return;
+            }
             if (!(l instanceof AlgorithmStartsListener || l instanceof AlgorithmEndsListener)) {
                 markRuntimeFallback("per-iteration listener attached: " + l.getClass().getName());
             }
@@ -461,6 +468,9 @@ public final class FlatJsprit {
                     ? policySupplier
                     : () -> wrapWithTimeTermination(policySupplier.get(), terminations);
             FlatVrpModel.Solution raw = FlatVrpSearch.solve(compiled.model, effectiveSupplier);
+            if (!reasonTrackers.isEmpty() && raw.unassignedCount > 0) {
+                populateUnassignedReasons(compiled, raw, reasonTrackers);
+            }
             VehicleRoutingProblemSolution materialized = FlatVrpCompiler.materialize(vrp, compiled, raw);
             solutions.add(materialized);
 
@@ -491,6 +501,110 @@ public final class FlatJsprit {
                 fallback.addInitialSolution(spec);
             }
             return fallback.searchSolutions();
+        }
+
+        private static void populateUnassignedReasons(
+                FlatVrpCompiler.CompiledProblem compiled,
+                FlatVrpModel.Solution raw,
+                List<UnassignedJobReasonTracker> trackers) {
+            FlatVrpModel m = compiled.getModel();
+            List<Job> jobs = compiled.jobs;
+            FlatVrpSchedule.Workspace w = new FlatVrpSchedule.Workspace(m);
+            FlatVrpModel.Score score = new FlatVrpModel.Score();
+            int maxRouteLen = 0;
+            for (int r = 0; r < raw.routeCount; r++) {
+                if (raw.routes[r].len > maxRouteLen) maxRouteLen = raw.routes[r].len;
+            }
+            int[] trial = new int[maxRouteLen + 2];
+            boolean[] usedVeh = new boolean[m.nVehicles];
+            for (int r = 0; r < raw.routeCount; r++) {
+                usedVeh[raw.routes[r].vehicle] = true;
+            }
+            List<String> failed = new ArrayList<>();
+
+            for (int u = 0; u < raw.unassignedCount; u++) {
+                int j = raw.unassigned[u];
+                failed.clear();
+                int firstVisit = m.jobFirst[j];
+                boolean paired = m.jobPaired[j];
+
+                // Probe active routes
+                for (int rIdx = 0; rIdx < raw.routeCount; rIdx++) {
+                    FlatVrpModel.Route r = raw.routes[rIdx];
+                    int v = r.vehicle;
+                    if (m.hasSkills && !m.isJobAllowed(j, v)) {
+                        failed.add("HardSkillConstraint");
+                        continue;
+                    }
+                    int n = r.len;
+                    for (int first = 0; first <= n; first++) {
+                        int secondMax = paired ? n : first;
+                        for (int second = first; second <= secondMax; second++) {
+                            int len = assembleTrial(r.stops, n, firstVisit, paired, first, second, trial);
+                            FlatVrpSchedule.evaluate(m, v, trial, len, w, false, score);
+                            if (!score.ok) {
+                                String name = violationToConstraintName(score.violation, paired);
+                                if (name != null) failed.add(name);
+                            }
+                        }
+                    }
+                }
+
+                // Probe unused vehicles (one per equivalence group) on empty routes
+                boolean[] seenGroup = new boolean[m.nVehicles];
+                for (int v = 0; v < m.nVehicles; v++) {
+                    if (!m.infinite && usedVeh[v]) continue;
+                    int rep = m.vehGroup[v];
+                    if (seenGroup[rep]) continue;
+                    seenGroup[rep] = true;
+                    if (m.hasSkills && !m.isJobAllowed(j, v)) {
+                        failed.add("HardSkillConstraint");
+                        continue;
+                    }
+                    int len = assembleTrial(trial, 0, firstVisit, paired, 0, 0, trial);
+                    FlatVrpSchedule.evaluate(m, v, trial, len, w, false, score);
+                    if (!score.ok) {
+                        String name = violationToConstraintName(score.violation, paired);
+                        if (name != null) failed.add(name);
+                    }
+                }
+
+                Job job = jobs.get(j);
+                for (UnassignedJobReasonTracker tracker : trackers) {
+                    tracker.informJobUnassigned(job, failed);
+                }
+            }
+        }
+
+        private static int assembleTrial(
+                int[] stops, int n, int firstVisit, boolean paired, int first, int second, int[] out) {
+            int pos = 0;
+            for (int i = 0; i < first; i++) out[pos++] = stops[i];
+            out[pos++] = firstVisit;
+            if (paired) {
+                for (int i = first; i < second; i++) out[pos++] = stops[i];
+                out[pos++] = firstVisit + 1;
+                for (int i = second; i < n; i++) out[pos++] = stops[i];
+            } else {
+                for (int i = first; i < n; i++) out[pos++] = stops[i];
+            }
+            return pos;
+        }
+
+        private static String violationToConstraintName(int violation, boolean paired) {
+            return switch (violation) {
+                case FlatVrpModel.VIOL_SKILLS -> "HardSkillConstraint";
+                case FlatVrpModel.VIOL_WINDOW, FlatVrpModel.VIOL_SHIFT, FlatVrpModel.VIOL_DURATION ->
+                        "VehicleDependentTimeWindowConstraints";
+                case FlatVrpModel.VIOL_CAPACITY -> paired
+                        ? "PickupAndDeliverShipmentLoadActivityLevelConstraint"
+                        : "ServiceLoadActivityLevelConstraint";
+                case FlatVrpModel.VIOL_DISTANCE -> "MaxDistanceConstraint";
+                case FlatVrpModel.VIOL_RIDE -> "MaxTimeInVehicleConstraint";
+                case FlatVrpModel.VIOL_TRAVEL -> "TravelConstraint";
+                case FlatVrpModel.VIOL_JOBS -> "MaxJobsConstraint";
+                default -> null;
+            };
         }
 
         private static FlatVrpPolicy wrapWithTimeTermination(
