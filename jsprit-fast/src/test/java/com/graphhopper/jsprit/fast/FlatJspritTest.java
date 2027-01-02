@@ -52,6 +52,7 @@ import com.graphhopper.jsprit.core.problem.vehicle.VehicleTypeImpl;
 import com.graphhopper.jsprit.core.util.Coordinate;
 import com.graphhopper.jsprit.core.util.EuclideanCosts;
 import com.graphhopper.jsprit.core.util.Solutions;
+import com.graphhopper.jsprit.core.util.UnassignedJobReasonTracker;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -997,5 +998,63 @@ class FlatJspritTest {
                 .buildAlgorithm();
         VehicleRoutingProblemSolution sol2 = Solutions.bestOf(alg2.searchSolutions());
         assertEquals(sol1.getCost(), sol2.getCost(), 1e-9, "Parallel multi-start must be deterministic for same seed");
+    }
+
+    @Test
+    @DisplayName("UnassignedJobReasonTracker stays on fast path and reports skill, TW, and capacity reasons")
+    void unassignedJobReasonTrackerWorksOnFastPath() {
+        VehicleRoutingProblem.Builder b = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE);
+        VehicleTypeImpl type = VehicleTypeImpl.Builder.newInstance("van")
+                .addCapacityDimension(0, 10)
+                .setFixedCost(50.0)
+                .setCostPerDistance(1.0)
+                .build();
+        b.addVehicle(VehicleImpl.Builder.newInstance("v1")
+                .setType(type)
+                .setStartLocation(Location.newInstance(0, 0))
+                .setEndLocation(Location.newInstance(0, 0))
+                .setEarliestStart(0)
+                .setLatestArrival(100)
+                .addSkill("standard")
+                .build());
+
+        // 1 normal assignable job + 3 unassignable jobs for distinct reasons
+        b.addJob(Service.Builder.newInstance("ok-job")
+                .setLocation(Location.newInstance(5, 0))
+                .addSizeDimension(0, 4)
+                .addTimeWindow(TimeWindow.newInstance(0, 80))
+                .build());
+        b.addJob(Service.Builder.newInstance("bad-skill")
+                .setLocation(Location.newInstance(5, 0))
+                .addSizeDimension(0, 2)
+                .addRequiredSkill("refrigerated")
+                .build());
+        b.addJob(Service.Builder.newInstance("bad-tw")
+                .setLocation(Location.newInstance(5, 0))
+                .addSizeDimension(0, 2)
+                .addTimeWindow(TimeWindow.newInstance(500, 600))
+                .build());
+        b.addJob(Service.Builder.newInstance("bad-cap")
+                .setLocation(Location.newInstance(5, 0))
+                .addSizeDimension(0, 50)
+                .build());
+
+        VehicleRoutingProblem vrp = b.build();
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setSeed(42L)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "100")
+                .buildAlgorithm();
+        UnassignedJobReasonTracker tracker = new UnassignedJobReasonTracker();
+        alg.addListener(tracker);
+
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+        assertTrue(alg.usedFastPath(), "UnassignedJobReasonTracker must not force fallback to jsprit-core");
+        assertValidSolution(vrp, sol);
+        assertEquals(3, sol.getUnassignedJobs().size());
+        assertEquals(1, tracker.getMostLikelyReasonCode("bad-skill"), "Expected skill reason code (1)");
+        assertEquals(2, tracker.getMostLikelyReasonCode("bad-tw"), "Expected time window reason code (2)");
+        assertEquals(3, tracker.getMostLikelyReasonCode("bad-cap"), "Expected capacity reason code (3)");
     }
 }
