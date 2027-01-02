@@ -43,6 +43,8 @@ public interface FlatVrpPolicy {
         return defaultCost;
     }
 
+    default void onSearchStart(double initialCost) {}
+
     default void onProgress(int percent) {}
 
     default boolean shouldStop(int iteration, double candidate, boolean accepted, double best) {

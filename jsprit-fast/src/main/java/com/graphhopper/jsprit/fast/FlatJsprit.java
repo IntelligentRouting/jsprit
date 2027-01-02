@@ -36,8 +36,10 @@ import com.graphhopper.jsprit.core.algorithm.recreate.listener.InsertionListener
 import com.graphhopper.jsprit.core.algorithm.ruin.JobFilter;
 import com.graphhopper.jsprit.core.algorithm.ruin.listener.RuinListener;
 import com.graphhopper.jsprit.core.algorithm.state.StateManager;
+import com.graphhopper.jsprit.core.algorithm.termination.IterationWithoutImprovementTermination;
 import com.graphhopper.jsprit.core.algorithm.termination.PrematureAlgorithmTermination;
 import com.graphhopper.jsprit.core.algorithm.termination.TimeTermination;
+import com.graphhopper.jsprit.core.algorithm.termination.VariationCoefficientTermination;
 import com.graphhopper.jsprit.core.problem.VehicleRoutingProblem;
 import com.graphhopper.jsprit.core.problem.constraint.ConstraintManager;
 import com.graphhopper.jsprit.core.problem.job.Job;
@@ -53,8 +55,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -195,6 +199,12 @@ public final class FlatJsprit {
                     }
                     continue;
                 }
+                if (key.equals(Jsprit.Parameter.REGRET_K_STRATEGY.toString())) {
+                    if (parseRegretStrategy(value) < 0) {
+                        return "unsupported REGRET_K_STRATEGY: " + value;
+                    }
+                    continue;
+                }
                 if (key.equals(Jsprit.Parameter.THREADS.toString())) {
                     try {
                         int threads = value == null ? 1 : Integer.parseInt(value);
@@ -322,6 +332,16 @@ public final class FlatJsprit {
                     vrp, compiled.compiled(), options, policySupplier, mode, fallbackBuilder);
         }
 
+        private static int parseRegretStrategy(String value) {
+            if (value == null) return FlatVrpModel.REGRET_SUM;
+            return switch (value.trim().toLowerCase(Locale.ROOT)) {
+                case "sum" -> FlatVrpModel.REGRET_SUM;
+                case "avg", "average" -> FlatVrpModel.REGRET_AVG;
+                case "max" -> FlatVrpModel.REGRET_MAX;
+                default -> -1;
+            };
+        }
+
         private FlatVrpModel.Options buildOptions() {
             FlatVrpModel.Options opts = new FlatVrpModel.Options();
             if (explicitSeed != null) {
@@ -343,6 +363,13 @@ public final class FlatJsprit {
                     opts.regretK = 0;
                 } else {
                     opts.regretK = Math.max(2, Integer.parseInt(regretK));
+                }
+            }
+            String regretStrategy = properties.getProperty(Jsprit.Parameter.REGRET_K_STRATEGY.toString());
+            if (regretStrategy != null) {
+                int parsed = parseRegretStrategy(regretStrategy);
+                if (parsed >= 0) {
+                    opts.regretKStrategy = parsed;
                 }
             }
             String threshold = properties.getProperty(Jsprit.Parameter.THRESHOLD_INI.toString());
@@ -384,6 +411,7 @@ public final class FlatJsprit {
 
         private final List<VehicleRoutingAlgorithmListener> attachedListeners = new ArrayList<>();
         private final List<UnassignedJobReasonTracker> reasonTrackers = new ArrayList<>();
+        private final List<VariationCoefficientTermination> vctListeners = new ArrayList<>();
         private final List<AlgorithmEventListener> attachedEventListeners = new ArrayList<>();
         private final List<PrematureAlgorithmTermination> terminations = new ArrayList<>();
         private final List<VehicleRoutingProblemSolution> addedInitialSolutions = new ArrayList<>();
@@ -438,6 +466,10 @@ public final class FlatJsprit {
                 reasonTrackers.add(tracker);
                 return;
             }
+            if (l instanceof VariationCoefficientTermination vct && l.getClass() == VariationCoefficientTermination.class) {
+                vctListeners.add(vct);
+                return;
+            }
             if (hasUnsupportedListenerInterface(l)) {
                 markRuntimeFallback("per-iteration listener attached: " + l.getClass().getName());
                 return;
@@ -472,8 +504,12 @@ public final class FlatJsprit {
         @Override
         public void addTerminationCriterion(PrematureAlgorithmTermination termination) {
             terminations.add(termination);
-            if (!(termination instanceof TimeTermination)) {
-                markRuntimeFallback("custom PrematureAlgorithmTermination attached: " + termination.getClass().getName());
+            if (termination == null) return;
+            Class<?> cls = termination.getClass();
+            if (cls != TimeTermination.class
+                    && cls != IterationWithoutImprovementTermination.class
+                    && cls != VariationCoefficientTermination.class) {
+                markRuntimeFallback("custom PrematureAlgorithmTermination attached: " + cls.getName());
             }
         }
 
@@ -517,9 +553,12 @@ public final class FlatJsprit {
                 }
             }
 
-            Supplier<FlatVrpPolicy> effectiveSupplier = terminations.isEmpty()
+            Thread primaryThread = Thread.currentThread();
+            AtomicBoolean sharedStop = new AtomicBoolean(false);
+            Supplier<FlatVrpPolicy> effectiveSupplier = (terminations.isEmpty() && vctListeners.isEmpty())
                     ? policySupplier
-                    : () -> wrapWithTimeTermination(policySupplier.get(), terminations);
+                    : () -> wrapWithTerminations(
+                            policySupplier.get(), vrp, terminations, vctListeners, primaryThread, sharedStop);
             FlatVrpModel.Solution raw = FlatVrpSearch.solve(compiled.model, effectiveSupplier);
             if (!reasonTrackers.isEmpty() && raw.unassignedCount > 0) {
                 populateUnassignedReasons(compiled, raw, reasonTrackers);
@@ -660,8 +699,13 @@ public final class FlatJsprit {
             };
         }
 
-        private static FlatVrpPolicy wrapWithTimeTermination(
-                FlatVrpPolicy delegate, List<PrematureAlgorithmTermination> terminations) {
+        private static FlatVrpPolicy wrapWithTerminations(
+                FlatVrpPolicy delegate,
+                VehicleRoutingProblem vrp,
+                List<PrematureAlgorithmTermination> terminations,
+                List<VariationCoefficientTermination> vctListeners,
+                Thread primaryThread,
+                AtomicBoolean sharedStop) {
             return new FlatVrpPolicy() {
                 @Override
                 public double insertionCost(FlatVrpModel p, FlatVrpModel.Route r) {
@@ -681,6 +725,19 @@ public final class FlatJsprit {
                 }
 
                 @Override
+                public void onSearchStart(double initialCost) {
+                    delegate.onSearchStart(initialCost);
+                    if (!vctListeners.isEmpty() && Thread.currentThread() == primaryThread) {
+                        VehicleRoutingProblemSolution initSol = new VehicleRoutingProblemSolution(
+                                Collections.emptyList(), Collections.emptyList(), initialCost);
+                        List<VehicleRoutingProblemSolution> initList = Collections.singletonList(initSol);
+                        for (int i = 0; i < vctListeners.size(); i++) {
+                            vctListeners.get(i).informIterationStarts(1, vrp, initList);
+                        }
+                    }
+                }
+
+                @Override
                 public void onProgress(int percent) {
                     delegate.onProgress(percent);
                 }
@@ -688,12 +745,42 @@ public final class FlatJsprit {
                 @Override
                 public boolean shouldStop(int iteration, double candidate, boolean accepted, double best) {
                     if (delegate.shouldStop(iteration, candidate, accepted, best)) {
+                        sharedStop.set(true);
                         return true;
                     }
+                    if (sharedStop.get()) {
+                        return true;
+                    }
+                    boolean isPrimary = Thread.currentThread() == primaryThread;
+                    SearchStrategy.DiscoveredSolution discovered = null;
+                    boolean stop = false;
                     for (int i = 0; i < terminations.size(); i++) {
-                        if (terminations.get(i).isPrematureBreak(null)) {
-                            return true;
+                        PrematureAlgorithmTermination term = terminations.get(i);
+                        if (term instanceof TimeTermination) {
+                            if (term.isPrematureBreak(null)) {
+                                stop = true;
+                                break;
+                            }
+                        } else if (isPrimary) {
+                            if (discovered == null) {
+                                VehicleRoutingProblemSolution stub = new VehicleRoutingProblemSolution(
+                                        Collections.emptyList(), Collections.emptyList(), candidate);
+                                discovered = new SearchStrategy.DiscoveredSolution(stub, accepted, null);
+                            }
+                            if (term.isPrematureBreak(discovered)) {
+                                stop = true;
+                                break;
+                            }
                         }
+                    }
+                    if (isPrimary && !vctListeners.isEmpty()) {
+                        for (int i = 0; i < vctListeners.size(); i++) {
+                            vctListeners.get(i).informIterationEnds(iteration, vrp, Collections.emptyList());
+                        }
+                    }
+                    if (stop) {
+                        sharedStop.set(true);
+                        return true;
                     }
                     return false;
                 }

@@ -1843,9 +1843,17 @@ public final class FlatVrpInsertion {
         if (topCount == 1) {
             value = 2147483647.0 - bestDelta;
         } else {
-            value = 0.0;
-            for (int i = 1; i < topCount; i++) {
-                value += top.delta[i] - bestDelta;
+            int strategy = p.options.regretKStrategy;
+            if (strategy == FlatVrpModel.REGRET_MAX) {
+                value = top.delta[topCount - 1] - bestDelta;
+            } else {
+                value = 0.0;
+                for (int i = 1; i < topCount; i++) {
+                    value += top.delta[i] - bestDelta;
+                }
+                if (strategy == FlatVrpModel.REGRET_AVG) {
+                    value /= (topCount - 1);
+                }
             }
         }
         int bestVeh = top.vehicle[0];
