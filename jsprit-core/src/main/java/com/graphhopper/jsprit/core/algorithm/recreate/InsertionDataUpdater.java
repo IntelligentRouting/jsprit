@@ -21,6 +21,9 @@ package com.graphhopper.jsprit.core.algorithm.recreate;
 import com.graphhopper.jsprit.core.algorithm.recreate.listener.InsertionListener;
 import com.graphhopper.jsprit.core.problem.VehicleRoutingProblem;
 import com.graphhopper.jsprit.core.problem.constraint.DependencyType;
+import com.graphhopper.jsprit.core.problem.cost.VehicleRoutingActivityCosts;
+import com.graphhopper.jsprit.core.problem.cost.WaitingTimeCosts;
+import com.graphhopper.jsprit.core.problem.vehicle.VehicleTypeImpl;
 import com.graphhopper.jsprit.core.problem.job.Job;
 import com.graphhopper.jsprit.core.problem.solution.route.VehicleRoute;
 import com.graphhopper.jsprit.core.problem.vehicle.Vehicle;
@@ -366,8 +369,33 @@ class InsertionDataUpdater {
     }
 
     static boolean hasDynamicEmptyRouteCosts(Collection<InsertionListener> listeners) {
+        return hasDynamicEmptyRouteCosts(listeners, null);
+    }
+
+    static boolean hasDynamicEmptyRouteCosts(Collection<InsertionListener> listeners, VehicleRoutingProblem vrp) {
         for (InsertionListener listener : listeners) {
             if (listener instanceof SolutionCompletenessRatio || listener instanceof DellAmicoFixCostCalculator) {
+                return true;
+            }
+            if (listener instanceof ConfigureLocalActivityInsertionCalculator
+                    && (vrp == null || hasNonZeroActivityCosts(vrp))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasNonZeroActivityCosts(VehicleRoutingProblem vrp) {
+        VehicleRoutingActivityCosts actCosts = vrp.getActivityCosts();
+        if (actCosts == null) {
+            return false;
+        }
+        if (actCosts.getClass() != WaitingTimeCosts.class) {
+            return true;
+        }
+        for (Vehicle v : vrp.getVehicles()) {
+            VehicleTypeImpl.VehicleCostParams cp = v.getType().getVehicleCostParams();
+            if (cp.perWaitingTimeUnit != 0.0 || cp.perServiceTimeUnit != 0.0) {
                 return true;
             }
         }

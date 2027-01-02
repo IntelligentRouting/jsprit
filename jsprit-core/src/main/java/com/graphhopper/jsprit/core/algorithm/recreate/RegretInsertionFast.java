@@ -159,7 +159,7 @@ public class RegretInsertionFast extends AbstractInsertionStrategy {
         BoundedInsertionQueue[] queues = new BoundedInsertionQueue[vrp.getJobs().values().size() + 2];
 
         // Per-pass cache of empty-route insertion costs (disabled if listeners vary empty-route costs per insertion)
-        InsertionDataUpdater.EmptyRouteCache emptyRouteCache = InsertionDataUpdater.hasDynamicEmptyRouteCosts(getListeners())
+        InsertionDataUpdater.EmptyRouteCache emptyRouteCache = InsertionDataUpdater.hasDynamicEmptyRouteCosts(getListeners(), vrp)
                 ? null : new InsertionDataUpdater.EmptyRouteCache(queues.length, dependencyTypes);
 
         // Affected-job tracker for incremental updates
