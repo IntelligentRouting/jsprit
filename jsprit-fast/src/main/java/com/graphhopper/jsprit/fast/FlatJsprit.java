@@ -594,7 +594,8 @@ public final class FlatJsprit {
         private static String violationToConstraintName(int violation, boolean paired) {
             return switch (violation) {
                 case FlatVrpModel.VIOL_SKILLS -> "HardSkillConstraint";
-                case FlatVrpModel.VIOL_WINDOW, FlatVrpModel.VIOL_DURATION -> "VehicleDependentTimeWindowConstraints";
+                case FlatVrpModel.VIOL_WINDOW, FlatVrpModel.VIOL_SHIFT, FlatVrpModel.VIOL_DURATION ->
+                        "VehicleDependentTimeWindowConstraints";
                 case FlatVrpModel.VIOL_CAPACITY -> paired
                         ? "PickupAndDeliverShipmentLoadActivityLevelConstraint"
                         : "ServiceLoadActivityLevelConstraint";

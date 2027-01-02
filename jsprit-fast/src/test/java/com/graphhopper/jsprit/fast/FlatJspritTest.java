@@ -1019,11 +1019,10 @@ class FlatJspritTest {
                 .addSkill("standard")
                 .build());
 
-        // 1 normal assignable job + 3 unassignable jobs for distinct reasons
+        // 1 normal assignable job (no restrictive TW) + 4 unassignable jobs for distinct reasons
         b.addJob(Service.Builder.newInstance("ok-job")
                 .setLocation(Location.newInstance(5, 0))
                 .addSizeDimension(0, 4)
-                .addTimeWindow(TimeWindow.newInstance(0, 80))
                 .build());
         b.addJob(Service.Builder.newInstance("bad-skill")
                 .setLocation(Location.newInstance(5, 0))
@@ -1039,6 +1038,10 @@ class FlatJspritTest {
                 .setLocation(Location.newInstance(5, 0))
                 .addSizeDimension(0, 50)
                 .build());
+        b.addJob(Service.Builder.newInstance("bad-shift")
+                .setLocation(Location.newInstance(60, 0))
+                .addSizeDimension(0, 2)
+                .build());
 
         VehicleRoutingProblem vrp = b.build();
         FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
@@ -1052,9 +1055,10 @@ class FlatJspritTest {
         VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
         assertTrue(alg.usedFastPath(), "UnassignedJobReasonTracker must not force fallback to jsprit-core");
         assertValidSolution(vrp, sol);
-        assertEquals(3, sol.getUnassignedJobs().size());
+        assertEquals(4, sol.getUnassignedJobs().size());
         assertEquals(1, tracker.getMostLikelyReasonCode("bad-skill"), "Expected skill reason code (1)");
         assertEquals(2, tracker.getMostLikelyReasonCode("bad-tw"), "Expected time window reason code (2)");
         assertEquals(3, tracker.getMostLikelyReasonCode("bad-cap"), "Expected capacity reason code (3)");
+        assertEquals(2, tracker.getMostLikelyReasonCode("bad-shift"), "Expected shift-end reason code (2)");
     }
 }
