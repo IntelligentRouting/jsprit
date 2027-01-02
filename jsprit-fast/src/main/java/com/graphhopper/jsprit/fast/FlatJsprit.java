@@ -595,6 +595,9 @@ public final class FlatJsprit {
             return fallback.searchSolutions();
         }
 
+        private static final int MAX_DIAGNOSTIC_SERVICE_INTERVALS = 24;
+        private static final int MAX_DIAGNOSTIC_SHIPMENT_INTERVALS = 8;
+
         private static void populateUnassignedReasons(
                 FlatVrpCompiler.CompiledProblem compiled,
                 FlatVrpModel.Solution raw,
@@ -608,6 +611,7 @@ public final class FlatJsprit {
                 if (raw.routes[r].len > maxRouteLen) maxRouteLen = raw.routes[r].len;
             }
             int[] trial = new int[maxRouteLen + 2];
+            int[] positions = new int[MAX_DIAGNOSTIC_SERVICE_INTERVALS + 1];
             boolean[] usedVeh = new boolean[m.nVehicles];
             for (int r = 0; r < raw.routeCount; r++) {
                 usedVeh[raw.routes[r].vehicle] = true;
@@ -619,8 +623,9 @@ public final class FlatJsprit {
                 failed.clear();
                 int firstVisit = m.jobFirst[j];
                 boolean paired = m.jobPaired[j];
+                boolean enRouteDelivery = !paired && m.visitKind[firstVisit] == FlatVrpModel.KIND_EN_ROUTE_DELIVERY;
 
-                // Probe active routes
+                // Probe active routes (bounded strided positions on long routes)
                 for (int rIdx = 0; rIdx < raw.routeCount; rIdx++) {
                     FlatVrpModel.Route r = raw.routes[rIdx];
                     int v = r.vehicle;
@@ -628,10 +633,22 @@ public final class FlatJsprit {
                         failed.add("HardSkillConstraint");
                         continue;
                     }
+                    if (r.score.jobs + 1 > m.vehMaxJobs[v]) {
+                        failed.add("MaxJobsConstraint");
+                        continue;
+                    }
+                    if (!enRouteDelivery && exceedsVehicleCapacity(m, j, v)) {
+                        failed.add(violationToConstraintName(FlatVrpModel.VIOL_CAPACITY, paired));
+                        continue;
+                    }
                     int n = r.len;
-                    for (int first = 0; first <= n; first++) {
-                        int secondMax = paired ? n : first;
-                        for (int second = first; second <= secondMax; second++) {
+                    int posCount = sampleDiagnosticPositions(
+                            n, paired ? MAX_DIAGNOSTIC_SHIPMENT_INTERVALS : MAX_DIAGNOSTIC_SERVICE_INTERVALS, positions);
+                    for (int p1 = 0; p1 < posCount; p1++) {
+                        int first = positions[p1];
+                        int p2End = paired ? posCount : (p1 + 1);
+                        for (int p2 = p1; p2 < p2End; p2++) {
+                            int second = positions[p2];
                             int len = assembleTrial(r.stops, n, firstVisit, paired, first, second, trial);
                             FlatVrpSchedule.evaluate(m, v, trial, len, w, false, score);
                             if (!score.ok) {
@@ -666,6 +683,35 @@ public final class FlatJsprit {
                     tracker.informJobUnassigned(job, failed);
                 }
             }
+        }
+
+        private static boolean exceedsVehicleCapacity(FlatVrpModel m, int job, int vehicle) {
+            int nDims = m.nDims;
+            int demBase = job * nDims;
+            int capBase = vehicle * nDims;
+            for (int d = 0; d < nDims; d++) {
+                if (m.jobDemand[demBase + d] > m.vehCap[capBase + d]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int sampleDiagnosticPositions(int n, int maxIntervals, int[] out) {
+            if (n <= maxIntervals) {
+                for (int i = 0; i <= n; i++) out[i] = i;
+                return n + 1;
+            }
+            int count = 0;
+            int prev = -1;
+            for (int k = 0; k <= maxIntervals; k++) {
+                int pos = (int) (((long) k * n) / maxIntervals);
+                if (pos != prev) {
+                    out[count++] = pos;
+                    prev = pos;
+                }
+            }
+            return count;
         }
 
         private static int assembleTrial(

@@ -1647,4 +1647,66 @@ class FlatJspritTest {
             assertTrue(unique.add(rw.removed[i]), "String ruin must not return duplicate jobs");
         }
     }
+
+    @Test
+    @DisplayName("UnassignedJobReasonTracker bounds post-search shipment diagnostic work on long routes")
+    void unassignedJobReasonTrackerBoundsShipmentDiagnosticsOnLongRoutes() {
+        VehicleRoutingProblem.Builder b = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE)
+                .setRoutingCost(new EuclideanCosts());
+        VehicleTypeImpl type = VehicleTypeImpl.Builder.newInstance("truck")
+                .addCapacityDimension(0, 1000)
+                .setCostPerDistance(1.0)
+                .build();
+        b.addVehicle(VehicleImpl.Builder.newInstance("v1")
+                .setType(type)
+                .setStartLocation(Location.newInstance(0, 0))
+                .setEarliestStart(0)
+                .setLatestArrival(10000)
+                .build());
+
+        // 60 assignable services create a long active route (L=60)
+        for (int i = 0; i < 60; i++) {
+            b.addJob(Service.Builder.newInstance("svc-" + i)
+                    .setLocation(Location.newInstance(i + 1, 0))
+                    .addSizeDimension(0, 1)
+                    .build());
+        }
+        // Two unassigned shipments: one violating time window, one exceeding vehicle capacity
+        b.addJob(Shipment.Builder.newInstance("bad-sh-tw")
+                .setPickupLocation(Location.newInstance(5, 0))
+                .setDeliveryLocation(Location.newInstance(10, 0))
+                .addSizeDimension(0, 1)
+                .addPickupTimeWindow(TimeWindow.newInstance(20000, 21000))
+                .addDeliveryTimeWindow(TimeWindow.newInstance(20000, 22000))
+                .build());
+        b.addJob(Shipment.Builder.newInstance("bad-sh-cap")
+                .setPickupLocation(Location.newInstance(5, 0))
+                .setDeliveryLocation(Location.newInstance(10, 0))
+                .addSizeDimension(0, 2000)
+                .build());
+
+        VehicleRoutingProblem vrp = b.build();
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setSeed(42L)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "10")
+                .buildAlgorithm();
+        UnassignedJobReasonTracker tracker = new UnassignedJobReasonTracker();
+        alg.addListener(tracker);
+
+        VehicleRoutingProblemSolution sol = Solutions.bestOf(alg.searchSolutions());
+        assertTrue(alg.usedFastPath());
+        assertValidSolution(vrp, sol);
+        assertEquals(2, sol.getUnassignedJobs().size());
+        assertEquals(2, tracker.getMostLikelyReasonCode("bad-sh-tw"), "Expected time window reason code (2)");
+        assertEquals(3, tracker.getMostLikelyReasonCode("bad-sh-cap"), "Expected capacity reason code (3)");
+
+        long twProbes = tracker.getFailedConstraintNamesFrequencyMapping().get("bad-sh-tw").getSumFreq();
+        long capProbes = tracker.getFailedConstraintNamesFrequencyMapping().get("bad-sh-cap").getSumFreq();
+        assertTrue(twProbes <= 64,
+                "Shipment diagnostics on L=60 route must be bounded (not O(L^2)=1891 pairs), got " + twProbes);
+        assertTrue(capProbes <= 2,
+                "Over-capacity shipment must short-circuit in O(1) per route, got " + capProbes);
+    }
 }
