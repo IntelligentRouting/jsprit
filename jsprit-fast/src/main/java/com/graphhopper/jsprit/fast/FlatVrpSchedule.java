@@ -732,15 +732,9 @@ public final class FlatVrpSchedule {
         simulate(p, vehicle, stops, n, w, detail, w.initialScore, -1, 0, false, true, out);
     }
 
-    public static double shortfall(FlatVrpModel p, int n) {
-        if (n >= p.options.minJobs) return 0.0;
-        return (p.options.minJobs - n) * p.options.minJobsWeight;
-    }
-
     public static double routeCost(FlatVrpModel p, int vehicle, FlatVrpModel.Score score) {
-        double n = score.jobs;
         double fixed = score.jobs > 0 ? p.vehFixed[vehicle] : 0.0;
-        return fixed + score.cost + score.penalty + shortfall(p, score.jobs) + p.options.balance * n * n;
+        return fixed + score.cost + score.penalty;
     }
 
     public static double objective(FlatVrpModel p, FlatVrpModel.Route[] routes, int routeCount,
@@ -749,9 +743,6 @@ public final class FlatVrpSchedule {
         for (int i = 0; i < routeCount; i++) {
             FlatVrpModel.Route r = routes[i];
             cost += routeCost(p, r.vehicle, r.score);
-        }
-        if (!p.infinite && p.options.minJobs > 0) {
-            cost += Math.max(0, p.nVehicles - routeCount) * shortfall(p, 0);
         }
         for (int i = 0; i < missingCount; i++) {
             int j = missing[i];

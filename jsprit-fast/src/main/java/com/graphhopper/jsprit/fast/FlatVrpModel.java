@@ -77,9 +77,6 @@ public final class FlatVrpModel {
         public boolean vehicleSwitch = true;
         public boolean backhauls = false;
         public boolean pickupsFirst = false;
-        public int minJobs = 0;
-        public double minJobsWeight = 0.0;
-        public double balance = 0.0;
     }
 
     public static final class Score {
