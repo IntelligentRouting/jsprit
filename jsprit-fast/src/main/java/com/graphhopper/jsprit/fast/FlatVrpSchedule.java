@@ -31,6 +31,9 @@ public final class FlatVrpSchedule {
     public static final class Bounds {
         public double[] departures = new double[32];
         public double[] latest = new double[32];
+        public double[] origStarts = new double[32];
+        public double[] origWaits = new double[32];
+        public double[] suffixWait = new double[32];
         public int len = 0; // 0 means unavailable/empty; otherwise n + 1
 
         public void clear() {
@@ -42,6 +45,9 @@ public final class FlatVrpSchedule {
                 int cap = Math.max(need, departures.length * 2);
                 departures = new double[cap];
                 latest = new double[cap];
+                origStarts = new double[cap];
+                origWaits = new double[cap];
+                suffixWait = new double[cap];
             }
         }
     }
@@ -199,14 +205,21 @@ public final class FlatVrpSchedule {
                     return;
                 }
             }
-            double start = serviceStart(p, visit, t + et);
+            double arr = t + et;
+            double start = serviceStart(p, visit, arr);
             if (start < 0.0) {
                 b.clear();
                 return;
             }
+            b.origStarts[i] = start;
+            b.origWaits[i] = start - arr;
             t = start + visitDur[visit];
             b.departures[i + 1] = t;
             prev = loc;
+        }
+        b.suffixWait[n] = 0.0;
+        for (int i = n - 1; i >= 0; i--) {
+            b.suffixWait[i] = b.origWaits[i] + b.suffixWait[i + 1];
         }
 
         b.latest[n] = maxEnd;
@@ -249,6 +262,52 @@ public final class FlatVrpSchedule {
             return;
         }
         b.len = n + 1;
+    }
+
+    /**
+     * Exact change in total waiting time on {@code stops[startIdx .. n-1]} when arrival at
+     * {@code stops[startIdx]} becomes {@code arrAtStartIdx} (single-window routes only).
+     * Exits in O(1) when the suffix has no waiting or as soon as a stop absorbs the time shift.
+     */
+    public static double downstreamWaitingDelta(
+            FlatVrpModel p, int[] stops, int n, int vehicle, Bounds b, int startIdx, double arrAtStartIdx) {
+        if (startIdx >= n) return 0.0;
+        if (b.suffixWait[startIdx] == 0.0 && arrAtStartIdx >= b.origStarts[startIdx]) {
+            return 0.0;
+        }
+        int nLocs = p.nLocs;
+        int tbl = p.vehTable[vehicle];
+        double[] times = p.times;
+        int[] visitLoc = p.visitLoc;
+        double[] visitDur = p.visitDuration;
+        int[] twCount = p.visitTwCount;
+        int[] twOff = p.visitTwOffset;
+        double[] twStart = p.twStart;
+        double[] origStarts = b.origStarts;
+        double[] origWaits = b.origWaits;
+        double[] suffixWait = b.suffixWait;
+
+        double deltaWait = 0.0;
+        double arr = arrAtStartIdx;
+        for (int k = startIdx; k < n; k++) {
+            int visit = stops[k];
+            double start = (twCount[visit] > 0 && arr < twStart[twOff[visit]]) ? twStart[twOff[visit]] : arr;
+            deltaWait += (start - arr) - origWaits[k];
+            double origStart = origStarts[k];
+            if (start == origStart) {
+                return deltaWait;
+            }
+            if (k + 1 < n && suffixWait[k + 1] == 0.0 && start > origStart) {
+                return deltaWait;
+            }
+            if (k + 1 < n) {
+                double dep = start + visitDur[visit];
+                int from = visitLoc[visit];
+                int to = visitLoc[stops[k + 1]];
+                arr = dep + (from == to ? 0.0 : times[tbl + from * nLocs + to]);
+            }
+        }
+        return deltaWait;
     }
 
     public static boolean fitsFor(FlatVrpModel p, int[] stops, int n, int vehicle, Bounds b, int visit, int pos) {
