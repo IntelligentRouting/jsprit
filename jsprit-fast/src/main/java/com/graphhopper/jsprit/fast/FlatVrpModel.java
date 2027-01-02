@@ -77,6 +77,7 @@ public final class FlatVrpModel {
         public boolean vehicleSwitch = true;
         public boolean backhauls = false;
         public boolean pickupsFirst = false;
+        public int threads = 1;
     }
 
     public static final class Score {

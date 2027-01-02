@@ -18,20 +18,98 @@
 package com.graphhopper.jsprit.fast;
 
 import java.util.Arrays;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.Supplier;
 
 /**
  * Main ruin-and-recreate ALNS search loop with Schrimpf threshold acceptance.
- * Compiled flat-array ALNS search loop.
+ * Compiled flat-array ALNS search loop, supporting deterministic parallel multi-start when
+ * {@link FlatVrpModel.Options#threads} &gt; 1.
  */
 public final class FlatVrpSearch {
 
     private static final double LN2 = Math.log(2.0);
+    private static final long SEED_STRIDE = 0x9e3779b97f4a7c15L;
 
     private FlatVrpSearch() {}
 
     public static FlatVrpModel.Solution solve(FlatVrpModel p, FlatVrpPolicy policy) {
+        FlatVrpPolicy effective = policy == null ? FlatVrpPolicy.STANDARD : policy;
+        return solveSingle(p, effective, p.options.seed, p.options.iterations, true);
+    }
+
+    /**
+     * Runs {@link FlatVrpSearch} using {@code policySupplier} so each parallel worker receives
+     * an isolated {@link FlatVrpPolicy} instance when {@code p.options.threads > 1}.
+     */
+    public static FlatVrpModel.Solution solve(FlatVrpModel p, Supplier<FlatVrpPolicy> policySupplier) {
+        Supplier<FlatVrpPolicy> supplier = policySupplier == null ? () -> FlatVrpPolicy.STANDARD : policySupplier;
+        int threads = Math.max(1, p.options.threads);
+        if (threads <= 1 || p.nJobs == 0 || p.options.iterations <= 1) {
+            FlatVrpPolicy pol = supplier.get();
+            return solveSingle(p, pol == null ? FlatVrpPolicy.STANDARD : pol, p.options.seed, p.options.iterations, true);
+        }
+
+        int workers = Math.min(threads, Math.max(1, p.options.iterations));
+        int perWorker = Math.max(1, (p.options.iterations + workers - 1) / workers);
+
+        FlatVrpModel.Solution[] results = new FlatVrpModel.Solution[workers];
+        ExecutorService pool = Executors.newFixedThreadPool(workers - 1, r -> {
+            Thread t = new Thread(r, "jsprit-fast-worker");
+            t.setDaemon(true);
+            return t;
+        });
+        try {
+            @SuppressWarnings("unchecked")
+            Future<FlatVrpModel.Solution>[] futures = new Future[workers - 1];
+            for (int w = 1; w < workers; w++) {
+                final int workerIdx = w;
+                final long workerSeed = p.options.seed + workerIdx * SEED_STRIDE;
+                Callable<FlatVrpModel.Solution> task = () -> {
+                    FlatVrpPolicy pol = supplier.get();
+                    return solveSingle(p, pol == null ? FlatVrpPolicy.STANDARD : pol, workerSeed, perWorker, false);
+                };
+                futures[w - 1] = pool.submit(task);
+            }
+            // Worker 0 runs on the calling thread and emits monotonic progress callbacks
+            FlatVrpPolicy pol0 = supplier.get();
+            results[0] = solveSingle(p, pol0 == null ? FlatVrpPolicy.STANDARD : pol0, p.options.seed, perWorker, true);
+
+            for (int w = 1; w < workers; w++) {
+                results[w] = futures[w - 1].get();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Interrupted during parallel jsprit-fast search", e);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof RuntimeException re) throw re;
+            throw new RuntimeException("Parallel jsprit-fast search failed", cause);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        FlatVrpModel.Solution best = results[0];
+        int totalIters = best.iterations;
+        for (int w = 1; w < workers; w++) {
+            FlatVrpModel.Solution cand = results[w];
+            totalIters += cand.iterations;
+            if (cand.cost < best.cost || (cand.cost == best.cost && cand.unassignedCount < best.unassignedCount)) {
+                best = cand;
+            }
+        }
+        best.iterations = totalIters;
+        return best;
+    }
+
+    private static FlatVrpModel.Solution solveSingle(
+            FlatVrpModel p, FlatVrpPolicy policy, long seed, int iterations, boolean reportProgress) {
         if (policy == null) policy = FlatVrpPolicy.STANDARD;
-        FlatVrpRuin.Rng rng = new FlatVrpRuin.Rng(p.options.seed);
+        FlatVrpRuin.Rng rng = new FlatVrpRuin.Rng(seed);
         FlatVrpSchedule.Workspace w = new FlatVrpSchedule.Workspace(p);
         FlatVrpRuin.RuinWorkspace rw = new FlatVrpRuin.RuinWorkspace(p);
         FlatVrpInsertion.Fleet fleet = new FlatVrpInsertion.Fleet(p);
@@ -45,7 +123,7 @@ public final class FlatVrpSearch {
         FlatVrpModel.Solution candidate = new FlatVrpModel.Solution(Math.max(8, current.routeCount + 4), p.nJobs);
         boolean[] skip = new boolean[p.nJobs];
 
-        int rounds = p.nJobs == 0 ? 0 : p.options.iterations;
+        int rounds = p.nJobs == 0 ? 0 : iterations;
         int lastPercent = -1;
         int completed = 0;
 
@@ -86,10 +164,12 @@ public final class FlatVrpSearch {
             }
             completed = i + 1;
 
-            int pct = Math.min(99, (completed * 100) / rounds);
-            if (pct != lastPercent) {
-                lastPercent = pct;
-                policy.onProgress(pct);
+            if (reportProgress) {
+                int pct = Math.min(99, (completed * 100) / rounds);
+                if (pct != lastPercent) {
+                    lastPercent = pct;
+                    policy.onProgress(pct);
+                }
             }
             if (policy.shouldStop(completed, cost, accepted, best.cost)) {
                 break;
