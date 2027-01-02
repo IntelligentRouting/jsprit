@@ -166,7 +166,7 @@ public class FlatJspritComparisonSuite {
         scenarios.add(servicesScenario("regret-all-60", 60, 6, 2, 601L, 0.0, false,
                 Map.of(Jsprit.Parameter.REGRET_K, "all")));
         scenarios.add(servicesScenario("threads-4-services-150", 150, 15, 3, 701L, 0.0, false,
-                Map.of(Jsprit.Parameter.THREADS, "4"), false));
+                Map.of(Jsprit.Parameter.THREADS, "4"), true));
         return scenarios;
     }
 

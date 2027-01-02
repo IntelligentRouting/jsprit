@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.Properties;
 import java.util.Random;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Entry point for the compiled flat-array ALNS fast path over standard jsprit problems.
@@ -168,8 +169,8 @@ public final class FlatJsprit {
             }
             if (key.equals(Jsprit.Parameter.THREADS.toString())) {
                 int threads = value == null ? 1 : Integer.parseInt(value);
-                if (threads > 1) {
-                    markIneligible("THREADS=" + threads + " requested (single-threaded fast engine)");
+                if (threads < 1) {
+                    markIneligible("invalid THREADS value: " + value);
                 }
                 return;
             }
@@ -261,14 +262,24 @@ public final class FlatJsprit {
                 return fallbackBuilder.buildAlgorithm();
             }
 
-            FlatVrpPolicy resolvedPolicy = policyFactory != null
-                    ? policyFactory.apply(compiled.compiled().getModel())
-                    : policy;
-            if (resolvedPolicy == null) {
-                resolvedPolicy = FlatVrpPolicy.STANDARD;
+            FlatVrpModel model = compiled.compiled().getModel();
+            Supplier<FlatVrpPolicy> policySupplier;
+            if (policyFactory != null) {
+                Function<FlatVrpModel, FlatVrpPolicy> pf = policyFactory;
+                policySupplier = () -> {
+                    FlatVrpPolicy p = pf.apply(model);
+                    return p == null ? FlatVrpPolicy.STANDARD : p;
+                };
+            } else {
+                FlatVrpPolicy fixedPolicy = policy == null ? FlatVrpPolicy.STANDARD : policy;
+                if (options.threads > 1 && fixedPolicy != FlatVrpPolicy.STANDARD) {
+                    logger.warn("FlatJsprit running single-threaded because a shared FlatVrpPolicy instance was passed; use setPolicyFactory(...) for THREADS={}", options.threads);
+                    options.threads = 1;
+                }
+                policySupplier = () -> fixedPolicy;
             }
             return new FlatVehicleRoutingAlgorithm(
-                    vrp, compiled.compiled(), options, resolvedPolicy, mode, fallbackBuilder);
+                    vrp, compiled.compiled(), options, policySupplier, mode, fallbackBuilder);
         }
 
         private FlatVrpModel.Options buildOptions() {
@@ -310,6 +321,10 @@ public final class FlatJsprit {
             if (noiseLevel != null) {
                 opts.noiseLevel = Double.parseDouble(noiseLevel);
             }
+            String threads = properties.getProperty(Jsprit.Parameter.THREADS.toString());
+            if (threads != null) {
+                opts.threads = Math.max(1, Integer.parseInt(threads));
+            }
             return opts;
         }
     }
@@ -323,7 +338,7 @@ public final class FlatJsprit {
         private final VehicleRoutingProblem vrp;
         private final FlatVrpCompiler.CompiledProblem compiled;
         private final FlatVrpModel.Options options;
-        private final FlatVrpPolicy policy;
+        private final Supplier<FlatVrpPolicy> policySupplier;
         private final Mode mode;
         private final Jsprit.Builder fallbackBuilder;
 
@@ -340,14 +355,14 @@ public final class FlatJsprit {
                 VehicleRoutingProblem vrp,
                 FlatVrpCompiler.CompiledProblem compiled,
                 FlatVrpModel.Options options,
-                FlatVrpPolicy policy,
+                Supplier<FlatVrpPolicy> policySupplier,
                 Mode mode,
                 Jsprit.Builder fallbackBuilder) {
             super(vrp, new SearchStrategyManager());
             this.vrp = vrp;
             this.compiled = compiled;
             this.options = options;
-            this.policy = policy;
+            this.policySupplier = policySupplier;
             this.mode = mode;
             this.fallbackBuilder = fallbackBuilder;
             super.setMaxIterations(options.iterations);
@@ -433,8 +448,8 @@ public final class FlatJsprit {
 
             usedFastPath = true;
             FlatVrpModel m = compiled.getModel();
-            logger.info("FlatJsprit using jsprit-fast engine (jobs={}, vehicles={}, locations={}, iterations={})",
-                    m.nJobs, m.nVehicles, m.nLocs, options.iterations);
+            logger.info("FlatJsprit using jsprit-fast engine (jobs={}, vehicles={}, locations={}, iterations={}, threads={})",
+                    m.nJobs, m.nVehicles, m.nLocs, options.iterations, options.threads);
             List<VehicleRoutingProblemSolution> solutions = new ArrayList<>(1);
             for (VehicleRoutingAlgorithmListener l : attachedListeners) {
                 if (l instanceof AlgorithmStartsListener starts) {
@@ -442,8 +457,10 @@ public final class FlatJsprit {
                 }
             }
 
-            FlatVrpPolicy effectivePolicy = terminations.isEmpty() ? policy : wrapWithTimeTermination(policy, terminations);
-            FlatVrpModel.Solution raw = FlatVrpSearch.solve(compiled.model, effectivePolicy);
+            Supplier<FlatVrpPolicy> effectiveSupplier = terminations.isEmpty()
+                    ? policySupplier
+                    : () -> wrapWithTimeTermination(policySupplier.get(), terminations);
+            FlatVrpModel.Solution raw = FlatVrpSearch.solve(compiled.model, effectiveSupplier);
             VehicleRoutingProblemSolution materialized = FlatVrpCompiler.materialize(vrp, compiled, raw);
             solutions.add(materialized);
 

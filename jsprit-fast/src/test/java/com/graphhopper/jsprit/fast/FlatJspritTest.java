@@ -949,4 +949,53 @@ class FlatJspritTest {
             assertValidSolution(vrp, sol);
         }
     }
+
+    @Test
+    @DisplayName("Parallel multi-start THREADS>1 is deterministic, thread-safe with policyFactory, and valid")
+    void parallelThreadsDeterministicAndValid() {
+        VehicleRoutingProblem.Builder b = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE);
+        VehicleTypeImpl type = VehicleTypeImpl.Builder.newInstance("van")
+                .addCapacityDimension(0, 40)
+                .setFixedCost(100.0)
+                .setCostPerDistance(1.0)
+                .build();
+        for (int v = 0; v < 4; v++) {
+            b.addVehicle(VehicleImpl.Builder.newInstance("v" + v).setType(type)
+                    .setStartLocation(Location.newInstance(20, 20)).build());
+        }
+        Random rng = new Random(77L);
+        for (int i = 0; i < 30; i++) {
+            b.addJob(Service.Builder.newInstance("j" + i)
+                    .setLocation(Location.newInstance(rng.nextDouble() * 40, rng.nextDouble() * 40))
+                    .addSizeDimension(0, 2 + rng.nextInt(4))
+                    .build());
+        }
+        VehicleRoutingProblem vrp = b.build();
+
+        AtomicInteger policyInstances = new AtomicInteger();
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg1 = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setSeed(1234L)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "400")
+                .setProperty(Jsprit.Parameter.THREADS, "4")
+                .setPolicyFactory(m -> {
+                    policyInstances.incrementAndGet();
+                    return FlatVrpPolicy.STANDARD;
+                })
+                .buildAlgorithm();
+        VehicleRoutingProblemSolution sol1 = Solutions.bestOf(alg1.searchSolutions());
+        assertTrue(alg1.usedFastPath());
+        assertEquals(4, policyInstances.get(), "Each parallel worker should receive its own policy instance");
+        assertValidSolution(vrp, sol1);
+
+        FlatJsprit.FlatVehicleRoutingAlgorithm alg2 = (FlatJsprit.FlatVehicleRoutingAlgorithm) FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setSeed(1234L)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "400")
+                .setProperty(Jsprit.Parameter.THREADS, "4")
+                .buildAlgorithm();
+        VehicleRoutingProblemSolution sol2 = Solutions.bestOf(alg2.searchSolutions());
+        assertEquals(sol1.getCost(), sol2.getCost(), 1e-9, "Parallel multi-start must be deterministic for same seed");
+    }
 }
