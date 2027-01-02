@@ -164,7 +164,7 @@ public class RegretInsertionConcurrentFast extends AbstractInsertionStrategy {
 
         // Use BoundedInsertionQueue instead of TreeSet - O(R) per job instead of O(n*R)
         BoundedInsertionQueue[] queues = new BoundedInsertionQueue[vrp.getJobs().values().size() + 2];
-        InsertionDataUpdater.EmptyRouteCache emptyRouteCache = InsertionDataUpdater.hasDynamicEmptyRouteCosts(getListeners())
+        InsertionDataUpdater.EmptyRouteCache emptyRouteCache = InsertionDataUpdater.hasDynamicEmptyRouteCosts(getListeners(), vrp)
                 ? null : new InsertionDataUpdater.EmptyRouteCache(queues.length, dependencyTypes);
         VehicleRoute lastModified = null;
         boolean firstRun = true;

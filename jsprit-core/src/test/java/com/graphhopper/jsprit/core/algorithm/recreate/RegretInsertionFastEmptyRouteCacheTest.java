@@ -330,4 +330,45 @@ class RegretInsertionFastEmptyRouteCacheTest {
         // 3 + 2 + 1 = 6 empty-route evaluations (all bypassed)
         assertEquals(6, calcRef[0].emptyRouteCalls.get());
     }
+
+    @Test
+    @DisplayName("Bypasses empty-route cache when ConfigureLocalActivityInsertionCalculator is active with nonzero activity costs")
+    void bypassesCacheForLocalActivityInsertionCalculatorWithNonZeroActivityCosts() {
+        VehicleType type = VehicleTypeImpl.Builder.newInstance("t")
+                .setCostPerDistance(1.0)
+                .setCostPerServiceTime(10.0)
+                .build();
+        VehicleImpl v = VehicleImpl.Builder.newInstance("v")
+                .setType(type)
+                .setStartLocation(Location.newInstance(0, 0))
+                .build();
+        VehicleRoutingProblem.Builder vrpBuilder = VehicleRoutingProblem.Builder.newInstance()
+                .addVehicle(v)
+                .setFleetSize(VehicleRoutingProblem.FleetSize.INFINITE);
+        List<Job> jobs = new ArrayList<>();
+        for (int i = 1; i <= 4; i++) {
+            Service s = Service.Builder.newInstance("s" + i)
+                    .setLocation(Location.newInstance(i * 10, 0))
+                    .setServiceTime(5.0)
+                    .build();
+            vrpBuilder.addJob(s);
+            jobs.add(s);
+        }
+        VehicleRoutingProblem vrp = vrpBuilder.build();
+        StateManager sm = new StateManager(vrp);
+        ConstraintManager cm = new ConstraintManager(vrp, sm);
+        cm.addLoadConstraint();
+        cm.addTimeWindowConstraint();
+        VehicleFleetManager fm = new InfiniteFleetManagerFactory(vrp.getVehicles()).createFleetManager(vrp);
+
+        CountingCalculator[] calcRef = new CountingCalculator[1];
+        RegretInsertionFast strategy = buildFastRegret(vrp, fm, sm, cm, calcRef);
+
+        List<VehicleRoute> routes = new ArrayList<>();
+        strategy.insertJobs(routes, jobs);
+
+        // ConfigureLocalActivityInsertionCalculator scales nonzero activity costs by solutionCompletenessRatio
+        // on every insertion, so empty-route costs change each step: 4 + 3 + 2 + 1 = 10 evaluations expected.
+        assertEquals(10, calcRef[0].emptyRouteCalls.get());
+    }
 }
