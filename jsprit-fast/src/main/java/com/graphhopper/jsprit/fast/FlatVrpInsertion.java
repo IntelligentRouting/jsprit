@@ -662,7 +662,7 @@ public final class FlatVrpInsertion {
 
     private static void evalTgSimple(
             FlatVrpModel p, Fleet fleet, FlatVrpModel.Route r, int ri,
-            FlatVrpModel.Score tgBase, TimingGroup tg, int job, double base, double jobExtra,
+            FlatVrpModel.Score tgBase, TimingGroup tg, int job, double base,
             ChoiceTable out, int outOffset, InsertionState state, FlatVrpSchedule.Workspace w) {
         int rep = tg.rep;
         int visit = p.jobFirst[job];
@@ -739,7 +739,7 @@ public final class FlatVrpInsertion {
                     double vc = zeroTS
                             ? (newDist * distRate)
                             : (newDist * distRate + newDriving * timeRate + newService * svcRate);
-                    rc = fixed + vc + jobExtra;
+                    rc = fixed + vc;
                 } else if (newDist - tol > maxDist || newEnd - endTol > maxEnd) {
                     continue;
                 } else {
@@ -815,7 +815,7 @@ public final class FlatVrpInsertion {
                     double vc = zeroTS
                             ? (newDist * fleet.pDistRate[g])
                             : (newDist * fleet.pDistRate[g] + newDriving * fleet.pTimeRate[g] + newService * fleet.pServiceRate[g]);
-                    rc = fleet.pFixed[g] + vc + jobExtra;
+                    rc = fleet.pFixed[g] + vc;
                 } else if (distLo > maxDist || endLo > maxEnd) {
                     continue;
                 } else {
@@ -840,7 +840,7 @@ public final class FlatVrpInsertion {
     private static void evalTgMonotone(
             FlatVrpModel p, Fleet fleet, FlatVrpModel.Route r, int ri,
             FlatVrpModel.Score tgBase, FlatVrpSchedule.Bounds bArr, TimingGroup tg,
-            int job, double base, double jobExtra,
+            int job, double base,
             ChoiceTable out, int outOffset, InsertionState state, FlatVrpSchedule.Workspace w) {
         int rep = tg.rep;
         double tgMaxEnd = tg.maxEnd;
@@ -939,7 +939,7 @@ public final class FlatVrpInsertion {
                     double vc = zeroTS
                             ? (newDist * distRate)
                             : (newDist * distRate + newDriving * timeRate + newService * svcRate);
-                    rc = fixed + vc + jobExtra;
+                    rc = fixed + vc;
                 } else if (newDist - tolD > maxDist) {
                     continue;
                 } else {
@@ -1027,7 +1027,7 @@ public final class FlatVrpInsertion {
                     double vc = zeroTS
                             ? (newDist * fleet.pDistRate[g])
                             : (newDist * fleet.pDistRate[g] + newDriving * fleet.pTimeRate[g] + newService * fleet.pServiceRate[g]);
-                    rc = fleet.pFixed[g] + vc + jobExtra;
+                    rc = fleet.pFixed[g] + vc;
                 } else if (distLo > maxDist) {
                     continue;
                 } else {
@@ -1060,7 +1060,7 @@ public final class FlatVrpInsertion {
     private static void evalTgShipment(
             FlatVrpModel p, Fleet fleet, FlatVrpModel.Route r, int ri, RouteInfo info,
             FlatVrpModel.Score tgBase, FlatVrpSchedule.Bounds bArr, TimingGroup tg,
-            int job, double base, double jobExtra,
+            int job, double base,
             ChoiceTable out, int outOffset, InsertionState state, FlatVrpSchedule.Workspace w) {
         int rep = tg.rep;
         double tgMaxEnd = tg.maxEnd;
@@ -1200,7 +1200,7 @@ public final class FlatVrpInsertion {
                                     double newService = baseService + pDur + dDur;
                                     priceShipmentCandidate(p, fleet, stops, n, ri, pVisit, first, first,
                                             newDist, newDriving, newService, baseDist, inDist + pdDist + outDist,
-                                            base, jobExtra, zeroTS, demBase, midMaxLoad, assembled, trialLen,
+                                            base, zeroTS, demBase, midMaxLoad, assembled, trialLen,
                                             out, outOffset, state, w);
                                 }
                             }
@@ -1310,7 +1310,7 @@ public final class FlatVrpInsertion {
                                             priceShipmentCandidate(p, fleet, stops, n, ri, pVisit, first, second,
                                                     newDist, newDriving, newService, baseDist,
                                                     inDist + pOutDist + dInDist + dOutDist,
-                                                    base, jobExtra, zeroTS, demBase, midMaxLoad, assembled, trialLen,
+                                                    base, zeroTS, demBase, midMaxLoad, assembled, trialLen,
                                                     out, outOffset, state, w);
                                         }
                                     }
@@ -1345,7 +1345,7 @@ public final class FlatVrpInsertion {
     private static void priceShipmentCandidate(
             FlatVrpModel p, Fleet fleet, int[] stops, int n, int ri, int pVisit,
             int first, int second, double newDist, double newDriving, double newService,
-            double baseDist, double addedDist, double base, double jobExtra, boolean zeroTS,
+            double baseDist, double addedDist, double base, boolean zeroTS,
             int demBase, long[] midMaxLoad, boolean assembled, int trialLen,
             ChoiceTable out, int outOffset, InsertionState state, FlatVrpSchedule.Workspace w) {
         double tolD = 1.0e-12 * (1.0 + Math.abs(newDist) + baseDist + addedDist);
@@ -1376,7 +1376,7 @@ public final class FlatVrpInsertion {
                 double vc = zeroTS
                         ? (newDist * fleet.pDistRate[g])
                         : (newDist * fleet.pDistRate[g] + newDriving * fleet.pTimeRate[g] + newService * fleet.pServiceRate[g]);
-                rc = fleet.pFixed[g] + vc + jobExtra;
+                rc = fleet.pFixed[g] + vc;
             } else if (distLo > maxDist) {
                 continue;
             } else {
@@ -1417,8 +1417,7 @@ public final class FlatVrpInsertion {
                 int len = assemble(state, r.stops, n, jFirst, paired, first, second);
                 FlatVrpSchedule.evaluateTiming(p, rep, state.trial, len, w, fleet.hasMultiWindows, sc);
                 if (!sc.ok) continue;
-                double scN = sc.jobs;
-                double scExtra = sc.penalty + FlatVrpSchedule.shortfall(p, sc.jobs) + p.options.balance * scN * scN;
+                double scExtra = sc.penalty;
                 double jitter = noise(p, state);
                 for (int idx = 0; idx < k; idx++) {
                     int g = elig[idx];
@@ -1497,17 +1496,14 @@ public final class FlatVrpInsertion {
         }
         ensureTgRoute(p, fleet, r, info, tgIdx, w);
         FlatVrpModel.Score tgBase = info.tgBase[tgIdx];
-        int newJobs = tgBase.jobs + 1;
-        double nj = newJobs;
-        double jobExtra = FlatVrpSchedule.shortfall(p, newJobs) + p.options.balance * nj * nj;
 
         if (p.simple && tgBase.ok) {
-            evalTgSimple(p, fleet, r, ri, tgBase, tg, job, base, jobExtra, out, outOffset, state, w);
+            evalTgSimple(p, fleet, r, ri, tgBase, tg, job, base, out, outOffset, state, w);
             return;
         }
         FlatVrpSchedule.Bounds bArr = info.tgBounds[tgIdx];
         if (fleet.monotoneWindowed && tg.sameEnd && tg.zeroWaiting && tgBase.ok && bArr.len > 0) {
-            evalTgMonotone(p, fleet, r, ri, tgBase, bArr, tg, job, base, jobExtra, out, outOffset, state, w);
+            evalTgMonotone(p, fleet, r, ri, tgBase, bArr, tg, job, base, out, outOffset, state, w);
             return;
         }
         if (p.jobPaired[job]
@@ -1519,7 +1515,7 @@ public final class FlatVrpInsertion {
                 && bArr.len > 0
                 && p.visitLoc[p.jobFirst[job]] >= 0
                 && p.visitLoc[p.jobFirst[job] + 1] >= 0) {
-            evalTgShipment(p, fleet, r, ri, info, tgBase, bArr, tg, job, base, jobExtra,
+            evalTgShipment(p, fleet, r, ri, info, tgBase, bArr, tg, job, base,
                     out, outOffset, state, w);
             return;
         }
@@ -1563,16 +1559,13 @@ public final class FlatVrpInsertion {
             int gv = fleet.equivRep[g];
             FlatVrpSchedule.evaluate(p, gv, state.trial, len, w, false, sc);
             if (!sc.ok) return;
-            double prev = p.infinite ? 0.0 : FlatVrpSchedule.shortfall(p, 0);
-            double base = prev - policy.insertionCostEmpty(p, gv);
+            double base = -policy.insertionCostEmpty(p, gv);
             out.set(outOffset + g, ri, gv, 0, 0, FlatVrpSchedule.routeCost(p, gv, sc) - base);
             return;
         }
         FlatVrpSchedule.evaluateTiming(p, tg.rep, state.trial, len, w, fleet.hasMultiWindows, sc);
         if (!sc.ok) return;
-        double scN = sc.jobs;
-        double scExtra = sc.penalty + FlatVrpSchedule.shortfall(p, sc.jobs) + p.options.balance * scN * scN;
-        double emptyPrev = p.infinite ? 0.0 : FlatVrpSchedule.shortfall(p, 0);
+        double scExtra = sc.penalty;
 
         for (int idx = 0; idx < eligCount; idx++) {
             int g = state.eligible[idx];
@@ -1590,7 +1583,7 @@ public final class FlatVrpInsertion {
                 }
             }
             if (!fitsCap) continue;
-            double base = emptyPrev - policy.insertionCostEmpty(p, gRep);
+            double base = -policy.insertionCostEmpty(p, gRep);
             double vc = sc.distance * fleet.pDistRate[g] + sc.driving * fleet.pTimeRate[g]
                     + sc.waiting * fleet.pWaitRate[g] + (sc.service + sc.rest) * fleet.pServiceRate[g];
             double fixed = sc.jobs > 0 ? fleet.pFixed[g] : 0.0;
