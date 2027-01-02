@@ -2004,7 +2004,11 @@ public final class FlatVrpInsertion {
         if (!p.infinite && maxRoutes > p.nVehicles) maxRoutes = p.nVehicles;
 
         state.noiseRng.reseed(rng.nextLong());
-        state.limit = byRegret ? p.options.regretK : 1;
+        int effectiveRegretK = p.options.regretK <= 0
+                ? Math.max(2, maxRoutes + gc)
+                : p.options.regretK;
+        state.top.ensure(effectiveRegretK);
+        state.limit = byRegret ? effectiveRegretK : 1;
         state.switchCache = !sequential && gc > 0 && ((long) pendingCount * maxRoutes <= 200000L / gc);
 
         int pCap = pendingCount;

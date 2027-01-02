@@ -166,13 +166,19 @@ public class FlatJspritComparisonSuite {
         scenarios.add(servicesScenario("regret-all-60", 60, 6, 2, 601L, 0.0, false,
                 Map.of(Jsprit.Parameter.REGRET_K, "all")));
         scenarios.add(servicesScenario("threads-4-services-150", 150, 15, 3, 701L, 0.0, false,
-                Map.of(Jsprit.Parameter.THREADS, "4")));
+                Map.of(Jsprit.Parameter.THREADS, "4"), false));
         return scenarios;
     }
 
     private static Scenario servicesScenario(
             String name, int nJobs, int nVeh, int nTypes, long seed,
             double waitRate, boolean heteroShiftEnds, Map<Jsprit.Parameter, String> props) {
+        return servicesScenario(name, nJobs, nVeh, nTypes, seed, waitRate, heteroShiftEnds, props, true);
+    }
+
+    private static Scenario servicesScenario(
+            String name, int nJobs, int nVeh, int nTypes, long seed,
+            double waitRate, boolean heteroShiftEnds, Map<Jsprit.Parameter, String> props, boolean expectFastPath) {
         Random rng = new Random(seed);
         List<Location> locs = new ArrayList<>();
         Location depot = loc("depot", 25.0, 25.0);
@@ -233,7 +239,7 @@ public class FlatJspritComparisonSuite {
         }
 
         b.setRoutingCost(new AsymmetricRoadMatrix(locs, seed + 999L, true));
-        return new Scenario(name, b.build(), props, true);
+        return new Scenario(name, b.build(), props, expectFastPath);
     }
 
     private static Scenario shipmentsScenario(String name, int nShipments, int nVeh, long seed, double waitRate) {

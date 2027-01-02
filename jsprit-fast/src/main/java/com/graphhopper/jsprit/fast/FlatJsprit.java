@@ -145,7 +145,35 @@ public final class FlatJsprit {
         public Builder setProperty(String key, String value) {
             properties.setProperty(key, value);
             fallbackBuilder.setProperty(key, value);
+            checkSupportedProperty(key, value);
             return this;
+        }
+
+        private void checkSupportedProperty(String key, String value) {
+            if (key == null) return;
+            if (key.equals(Jsprit.Parameter.ITERATIONS.toString())
+                    || key.equals(Jsprit.Parameter.VEHICLE_SWITCH.toString())
+                    || key.equals(Jsprit.Parameter.REGRET_K.toString())
+                    || key.equals(Jsprit.Parameter.THRESHOLD_INI.toString())
+                    || key.equals(Jsprit.Parameter.THRESHOLD_ALPHA.toString())
+                    || key.equals(Jsprit.Parameter.INSERTION_NOISE_PROB.toString())
+                    || key.equals(Jsprit.Parameter.INSERTION_NOISE_LEVEL.toString())) {
+                return;
+            }
+            if (key.equals(Jsprit.Parameter.FAST_REGRET.toString())) {
+                if (value != null && !Boolean.parseBoolean(value)) {
+                    markIneligible("FAST_REGRET=false requested");
+                }
+                return;
+            }
+            if (key.equals(Jsprit.Parameter.THREADS.toString())) {
+                int threads = value == null ? 1 : Integer.parseInt(value);
+                if (threads > 1) {
+                    markIneligible("THREADS=" + threads + " requested (single-threaded fast engine)");
+                }
+                return;
+            }
+            markIneligible("unsupported property: " + key + "=" + value);
         }
 
         public Builder setStateAndConstraintManager(StateManager stateManager, ConstraintManager constraintManager) {
@@ -211,13 +239,14 @@ public final class FlatJsprit {
 
         public VehicleRoutingAlgorithm buildAlgorithm() {
             if (mode == Mode.FALLBACK) {
+                logger.info("FlatJsprit using jsprit-core (mode=FALLBACK)");
                 return fallbackBuilder.buildAlgorithm();
             }
             if (builderIneligibleReason != null) {
                 if (mode == Mode.STRICT) {
                     throw new UnsupportedOperationException("Flat engine ineligible: " + builderIneligibleReason);
                 }
-                logger.debug("FlatJsprit falling back to standard Jsprit: {}", builderIneligibleReason);
+                logger.warn("FlatJsprit falling back to jsprit-core: {}", builderIneligibleReason);
                 return fallbackBuilder.buildAlgorithm();
             }
 
@@ -228,7 +257,7 @@ public final class FlatJsprit {
                     throw new UnsupportedOperationException(
                             "Flat engine ineligible: " + compiled.eligibility().reason());
                 }
-                logger.debug("FlatJsprit falling back to standard Jsprit: {}", compiled.eligibility().reason());
+                logger.warn("FlatJsprit falling back to jsprit-core: {}", compiled.eligibility().reason());
                 return fallbackBuilder.buildAlgorithm();
             }
 
@@ -258,8 +287,12 @@ public final class FlatJsprit {
                 opts.vehicleSwitch = Boolean.parseBoolean(vehSwitch);
             }
             String regretK = properties.getProperty(Jsprit.Parameter.REGRET_K.toString());
-            if (regretK != null && !regretK.equalsIgnoreCase("all")) {
-                opts.regretK = Math.max(2, Integer.parseInt(regretK));
+            if (regretK != null) {
+                if (regretK.equalsIgnoreCase("all")) {
+                    opts.regretK = 0;
+                } else {
+                    opts.regretK = Math.max(2, Integer.parseInt(regretK));
+                }
             }
             String threshold = properties.getProperty(Jsprit.Parameter.THRESHOLD_INI.toString());
             if (threshold != null) {
@@ -327,6 +360,14 @@ public final class FlatJsprit {
             return usedFastPath;
         }
 
+        /**
+         * Returns the runtime fallback reason if a listener, termination criterion, or initial
+         * solution forced fallback to standard {@link Jsprit}, or {@code null} if eligible for fast path.
+         */
+        public String getFallbackReason() {
+            return runtimeFallbackReason;
+        }
+
         @Override
         public void setMaxIterations(int maxIterations) {
             super.setMaxIterations(maxIterations);
@@ -385,12 +426,15 @@ public final class FlatJsprit {
                 if (mode == Mode.STRICT) {
                     throw new UnsupportedOperationException("Flat engine ineligible: " + runtimeFallbackReason);
                 }
-                logger.debug("FlatVehicleRoutingAlgorithm falling back to standard Jsprit: {}", runtimeFallbackReason);
+                logger.warn("FlatJsprit falling back to jsprit-core at runtime: {}", runtimeFallbackReason);
                 usedFastPath = false;
                 return runFallback();
             }
 
             usedFastPath = true;
+            FlatVrpModel m = compiled.getModel();
+            logger.info("FlatJsprit using jsprit-fast engine (jobs={}, vehicles={}, locations={}, iterations={})",
+                    m.nJobs, m.nVehicles, m.nLocs, options.iterations);
             List<VehicleRoutingProblemSolution> solutions = new ArrayList<>(1);
             for (VehicleRoutingAlgorithmListener l : attachedListeners) {
                 if (l instanceof AlgorithmStartsListener starts) {
