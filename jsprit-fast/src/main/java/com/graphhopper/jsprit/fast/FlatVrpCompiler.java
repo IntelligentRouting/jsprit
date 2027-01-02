@@ -700,18 +700,48 @@ public final class FlatVrpCompiler {
         return Arrays.asList(v.getType().getTypeId(), v.getType().getProfile(), v.getType().getMaxVelocity());
     }
 
+    /**
+     * Generates up to 32 spread (from, to) index pairs covering start, middle, end, and reverse legs
+     * so localized tolls, asymmetric vehicle restrictions, or time-dependent edges are caught early.
+     */
+    private static int[][] sampleLocationPairs(int n) {
+        if (n < 2) return new int[0][0];
+        List<int[]> pairs = new ArrayList<>(32);
+        int maxConsec = Math.min(8, n - 1);
+        int stride = Math.max(1, (n - 1) / maxConsec);
+        for (int i = 0; i < n - 1 && pairs.size() < 16; i += stride) {
+            int j = Math.min(n - 1, i + 1);
+            pairs.add(new int[]{i, j});
+            pairs.add(new int[]{j, i});
+        }
+        // Cross-span pairs (first <-> last, quarters, opposite ends)
+        int[][] cross = {
+                {0, n - 1}, {n - 1, 0},
+                {0, n / 2}, {n / 2, 0},
+                {n / 2, n - 1}, {n - 1, n / 2},
+                {n / 4, (3 * n) / 4}, {(3 * n) / 4, n / 4},
+                {1, n - 1}, {n - 1, 1}
+        };
+        for (int[] c : cross) {
+            if (c[0] != c[1] && c[0] >= 0 && c[1] >= 0 && c[0] < n && c[1] < n && pairs.size() < 32) {
+                pairs.add(c);
+            }
+        }
+        return pairs.toArray(new int[0][]);
+    }
+
     private static Integer findMatchingSampleProfile(
             VehicleRoutingTransportCosts tc, Vehicle candidate, List<Vehicle> reps, List<Location> locs) {
         int n = locs.size();
         if (n < 2) return 0;
-        int pairs = Math.min(8, n - 1);
+        int[][] pairs = sampleLocationPairs(n);
         double t0 = clampVal(candidate.getEarliestDeparture());
         for (int pIdx = 0; pIdx < reps.size(); pIdx++) {
             Vehicle rep = reps.get(pIdx);
             boolean match = true;
-            for (int k = 0; k < pairs; k++) {
-                Location a = locs.get(k);
-                Location b = locs.get((k + 1) % n);
+            for (int[] pair : pairs) {
+                Location a = locs.get(pair[0]);
+                Location b = locs.get(pair[1]);
                 double d1 = tc.getDistance(a, b, t0, candidate);
                 double d2 = tc.getDistance(a, b, t0, rep);
                 double tm1 = tc.getTransportTime(a, b, t0, null, candidate);
@@ -739,10 +769,10 @@ public final class FlatVrpCompiler {
         double t2 = rep.getLatestArrival() < FlatVrpModel.UNLIMITED && rep.getLatestArrival() > t0
                 ? 0.5 * (t0 + rep.getLatestArrival())
                 : t0 + 14400.0;
-        int samples = Math.min(8, n - 1);
-        for (int k = 0; k < samples; k++) {
-            Location a = locs.get(k);
-            Location b = locs.get((k + 1) % n);
+        int[][] pairs = sampleLocationPairs(n);
+        for (int[] pair : pairs) {
+            Location a = locs.get(pair[0]);
+            Location b = locs.get(pair[1]);
             double d0 = tc.getDistance(a, b, t0, rep);
             double tm0 = tc.getTransportTime(a, b, t0, null, rep);
             double c0 = tc.getTransportCost(a, b, t0, null, rep);
@@ -767,10 +797,10 @@ public final class FlatVrpCompiler {
         VehicleTypeImpl.VehicleCostParams cp = v.getType().getVehicleCostParams();
         double effTimeRate = distanceOnlyCost ? 0.0 : cp.perTransportTimeUnit;
         double t0 = clampVal(v.getEarliestDeparture());
-        int samples = Math.min(8, n - 1);
-        for (int k = 0; k < samples; k++) {
-            Location a = locs.get(k);
-            Location b = locs.get((k + 1) % n);
+        int[][] pairs = sampleLocationPairs(n);
+        for (int[] pair : pairs) {
+            Location a = locs.get(pair[0]);
+            Location b = locs.get(pair[1]);
             double d = tc.getDistance(a, b, t0, v);
             double t = tc.getTransportTime(a, b, t0, null, v);
             if (!Double.isFinite(d) || !Double.isFinite(t) || d < 0.0 || t < 0.0) continue;

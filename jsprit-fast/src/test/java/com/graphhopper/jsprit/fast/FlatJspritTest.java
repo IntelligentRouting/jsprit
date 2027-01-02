@@ -780,4 +780,59 @@ class FlatJspritTest {
             assertValidSolution(vrp, sol);
         }
     }
+
+    @Test
+    @DisplayName("Unsupported properties trigger fallback instead of silent ignore, while REGRET_K=all runs natively")
+    void strictPropertyDetectionAndRegretAll() {
+        VehicleRoutingProblem.Builder b = VehicleRoutingProblem.Builder.newInstance()
+                .setFleetSize(VehicleRoutingProblem.FleetSize.FINITE);
+        VehicleTypeImpl type = VehicleTypeImpl.Builder.newInstance("t")
+                .addCapacityDimension(0, 20)
+                .setFixedCost(100.0)
+                .setCostPerDistance(1.0)
+                .build();
+        b.addVehicle(VehicleImpl.Builder.newInstance("v1").setType(type)
+                .setStartLocation(Location.newInstance(0, 0)).build());
+        b.addVehicle(VehicleImpl.Builder.newInstance("v2").setType(type)
+                .setStartLocation(Location.newInstance(0, 0)).build());
+        for (int i = 0; i < 8; i++) {
+            b.addJob(Service.Builder.newInstance("j" + i)
+                    .setLocation(Location.newInstance((i + 1) * 3, (i % 3) * 4))
+                    .addSizeDimension(0, 2)
+                    .build());
+        }
+        VehicleRoutingProblem vrp = b.build();
+
+        // REGRET_K=all runs natively on jsprit-fast
+        FlatJsprit.Builder regretAllBuilder = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setSeed(42L)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "100")
+                .setProperty(Jsprit.Parameter.REGRET_K, "all");
+        assertTrue(regretAllBuilder.checkEligibility().eligible());
+        FlatJsprit.FlatVehicleRoutingAlgorithm regretAllAlg =
+                (FlatJsprit.FlatVehicleRoutingAlgorithm) regretAllBuilder.buildAlgorithm();
+        VehicleRoutingProblemSolution regretAllSol = Solutions.bestOf(regretAllAlg.searchSolutions());
+        assertTrue(regretAllAlg.usedFastPath());
+        assertNull(regretAllAlg.getFallbackReason());
+        assertValidSolution(vrp, regretAllSol);
+
+        // Unsupported property (FIXED_COST_PARAM) must NOT be silently ignored
+        FlatJsprit.Builder unsupportedBuilder = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.STRICT)
+                .setProperty(Jsprit.Parameter.FIXED_COST_PARAM, "0.5");
+        FlatVrpCompiler.EligibilityResult elig = unsupportedBuilder.checkEligibility();
+        assertFalse(elig.eligible());
+        assertTrue(elig.reason().contains("unsupported property"), "Expected clear reason, got: " + elig.reason());
+        assertThrows(UnsupportedOperationException.class, unsupportedBuilder::buildAlgorithm);
+
+        // In AUTO mode it falls back cleanly to jsprit-core
+        VehicleRoutingAlgorithm autoAlg = FlatJsprit.Builder.newInstance(vrp)
+                .setMode(FlatJsprit.Mode.AUTO)
+                .setProperty(Jsprit.Parameter.ITERATIONS, "50")
+                .setProperty(Jsprit.Parameter.FIXED_COST_PARAM, "0.5")
+                .buildAlgorithm();
+        assertFalse(autoAlg instanceof FlatJsprit.FlatVehicleRoutingAlgorithm);
+        assertValidSolution(vrp, Solutions.bestOf(autoAlg.searchSolutions()));
+    }
 }
